@@ -127,10 +127,10 @@ impl LowPassFir {
 
         for (i, out_elem) in out.iter_mut().enumerate() {
             let mut acc = 0.0f32;
-            for j in 0..taps {
+            for (j, &coefficient) in self.fir.iter().enumerate() {
                 let idx = i as isize + j as isize - mid as isize;
                 if idx >= 0 && (idx as usize) < samples.len() {
-                    acc += samples[idx as usize] * self.fir[j];
+                    acc += samples[idx as usize] * coefficient;
                 }
             }
             *out_elem = acc;
@@ -180,6 +180,48 @@ impl LowPassFir {
 mod tests {
     use super::*;
     use approx::assert_relative_eq;
+
+    #[test]
+    fn test_lowpass_fir_matches_indexed_convolution() {
+        // Preserve the pre-iterator implementation as a bit-exact oracle,
+        // including accumulation order and zero-padding at both edges.
+        #[allow(clippy::needless_range_loop)]
+        fn indexed_reference(filter: &LowPassFir, samples: &[f32]) -> Vec<f32> {
+            let taps = filter.fir.len();
+            let mid = taps / 2;
+            let mut out = vec![0.0f32; samples.len()];
+            for (i, out_elem) in out.iter_mut().enumerate() {
+                let mut acc = 0.0f32;
+                for j in 0..taps {
+                    let idx = i as isize + j as isize - mid as isize;
+                    if idx >= 0 && (idx as usize) < samples.len() {
+                        acc += samples[idx as usize] * filter.fir[j];
+                    }
+                }
+                *out_elem = acc;
+            }
+            out
+        }
+
+        for taps in [1, 2, 3, 16, 17, 256, 257] {
+            let filter = LowPassFir::new(15_000.0, 240_000.0, taps);
+            for len in [0, 1, 2, 7, 16, 257, 513] {
+                let samples: Vec<f32> = (0..len)
+                    .map(|i| ((i * 37 % 101) as f32 - 50.0) / 32.0)
+                    .collect();
+                let actual: Vec<u32> = filter
+                    .process(&samples)
+                    .iter()
+                    .map(|x| x.to_bits())
+                    .collect();
+                let expected: Vec<u32> = indexed_reference(&filter, &samples)
+                    .iter()
+                    .map(|x| x.to_bits())
+                    .collect();
+                assert_eq!(actual, expected, "taps={taps}, len={len}");
+            }
+        }
+    }
 
     #[test]
     fn test_lowpass_fir_creation() {
