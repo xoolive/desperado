@@ -119,9 +119,11 @@ impl Mp2Decoder {
                     let channels = decoded.header.channels();
                     let samples_per_channel = decoded.pcm.first().map_or(0, Vec::len);
                     pcm.reserve(samples_per_channel * channels);
-                    for i in 0..samples_per_channel {
-                        for ch in 0..channels {
-                            pcm.push(decoded.pcm[ch][i].clamp(-1.0, 1.0) as f32);
+                    if let Some(first_channel) = decoded.pcm.first() {
+                        for (i, _) in first_channel.iter().enumerate() {
+                            for channel in &decoded.pcm[..channels] {
+                                pcm.push(channel[i].clamp(-1.0, 1.0) as f32);
+                            }
                         }
                     }
                     self.frames_decoded += 1;

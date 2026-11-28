@@ -1014,8 +1014,8 @@ impl OfdmProcessor {
 
         // Initialize the sliding window sum over the first `window` samples
         let mut current_strength: f32 = 0.0;
-        for i in 0..window {
-            current_strength += self.buffer[i].re.abs() + self.buffer[i].im.abs();
+        for sample in &self.buffer[..window] {
+            current_strength += sample.re.abs() + sample.im.abs();
         }
 
         // Update s_level from these initial samples too
