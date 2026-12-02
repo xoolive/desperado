@@ -1473,10 +1473,10 @@ dependencies = [
 
 [[package]]
 name = "hdradio"
-version = "0.5.0"
+version = "0.5.2"
 dependencies = [
  "approx",
- "clap 4.6.7",
+ "clap 4.6.10",
  "crossbeam-channel",
  "desperado",
  "hdradio-syom",
