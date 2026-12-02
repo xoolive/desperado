@@ -59,11 +59,15 @@ fn decode_tokens_from_env(env: &[f64], sample_rate: f64) -> (Vec<String>, Vec<Mo
 
     for k in [0.10, 0.20, 0.30, 0.40] {
         let thr = mean + k * std;
-        let bits: Vec<bool> = env.iter().map(|&x| x > thr).collect();
+        let mut bits: Vec<bool> = env.iter().map(|&x| x > thr).collect();
+        // Morse keying lasts tens/hundreds of milliseconds. Remove brief
+        // threshold excursions before estimating dot length; otherwise a few
+        // noise spikes can make the inferred clock arbitrarily fast.
+        suppress_short_runs(&mut bits, (sample_rate * 0.02).round().max(1.0) as usize);
 
         let on_ratio = bits.iter().filter(|&&b| b).count() as f64 / bits.len() as f64;
 
-        if let Some(tokens) = decode_tokens_from_bits(&bits) {
+        if let Some(tokens) = decode_tokens_from_bits(&bits, sample_rate) {
             let runs = run_lengths(&bits);
             let on_durations: Vec<usize> = runs
                 .iter()
@@ -95,9 +99,11 @@ fn decode_tokens_from_env(env: &[f64], sample_rate: f64) -> (Vec<String>, Vec<Mo
     (out, attempts)
 }
 
-fn decode_tokens_from_bits(bits: &[bool]) -> Option<Vec<String>> {
+fn decode_tokens_from_bits(bits: &[bool], sample_rate: f64) -> Option<Vec<String>> {
     let on_ratio = bits.iter().filter(|&&b| b).count() as f64 / bits.len() as f64;
-    if !(0.25..0.55).contains(&on_ratio) {
+    // Idents are intermittent: a valid burst in a long window may have a
+    // duty cycle far below 25%. Silence/continuous tone still fail this gate.
+    if !(0.01..0.85).contains(&on_ratio) {
         return None;
     }
 
@@ -115,6 +121,11 @@ fn decode_tokens_from_bits(bits: &[bool]) -> Option<Vec<String>> {
     }
 
     let dot = estimate_dot_len(&on_durations)?;
+    // VOR/ILS identification is slow Morse, not arbitrary high-speed keying.
+    // Band-limited noise can otherwise resemble very short dots and dashes.
+    if !(0.05..=0.25).contains(&(dot / sample_rate)) {
+        return None;
+    }
     let mut symbols = Vec::<String>::new();
     let mut cur = String::new();
 
@@ -196,6 +207,22 @@ fn decode_tokens_from_bits(bits: &[bool]) -> Option<Vec<String>> {
     }
 }
 
+fn suppress_short_runs(bits: &mut [bool], min_samples: usize) {
+    // First bridge short internal dropouts, then remove short on-pulses.
+    // Never invent a pulse by filling a leading/trailing off-run.
+    for value in [false, true] {
+        let runs = run_lengths(bits);
+        let mut start = 0;
+        for (on, len) in runs {
+            let end = start + len;
+            if on == value && len < min_samples && (value || (start > 0 && end < bits.len())) {
+                bits[start..end].fill(!value);
+            }
+            start = end;
+        }
+    }
+}
+
 pub fn run_lengths(bits: &[bool]) -> Vec<(bool, usize)> {
     if bits.is_empty() {
         return Vec::new();
@@ -222,8 +249,16 @@ fn estimate_dot_len(on_durations: &[usize]) -> Option<f64> {
         return None;
     }
     v.sort_unstable();
-    let half = (v.len() / 2).max(1);
-    let short = &v[..half];
+    // A dash-heavy ident such as OCK has fewer than 50% dots. Averaging the
+    // lower half mixes dashes into the dot estimate and can classify every
+    // element as a dot. Anchor on the lower quartile, then average only the
+    // nearby short-element cluster.
+    let anchor = v[v.len() / 4] as f64;
+    let short: Vec<_> = v
+        .iter()
+        .copied()
+        .filter(|&n| (0.7 * anchor..=1.4 * anchor).contains(&(n as f64)))
+        .collect();
     Some(short.iter().sum::<usize>() as f64 / short.len() as f64)
 }
 

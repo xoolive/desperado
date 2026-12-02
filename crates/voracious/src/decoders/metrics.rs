@@ -7,14 +7,14 @@
 //!
 //! - **SNR at 9960 Hz:** Signal-to-noise ratio of the main VOR identification tone
 //! - **SNR at 30 Hz:** Signal-to-noise ratio of the reference/variable 30 Hz subcarrier
-//! - **Phase Lock Quality:** Correlation between variable and reference signals
+//! - **Phase Lock Quality:** Stability and purity of the relative 30 Hz phase
 //! - **Radial Variance:** Circular variance of measured radial headings (stability indicator)
 //! - **Clipping Ratio:** Percentage of I/Q samples that saturate (overload detector)
 //!
 //! # Algorithm Notes
 //!
 //! - **Tone Power Measurement:** Uses I/Q correlation at specific frequencies via Goertzel-like algorithm
-//! - **Phase Lock:** Computes normalized dot product of var_30 and ref_30 signals
+//! - **Phase Lock:** Circular coherence across subwindows, weighted by 30 Hz purity
 //! - **Circular Variance:** Converts degree-based radials to unit vectors, measures spread
 //! - **Clipping Detection:** Tracks when |I| ≥ 0.98 or |Q| ≥ 0.98 during sample collection
 
@@ -55,21 +55,19 @@ pub fn compute_signal_quality(
         &[9600.0, 9700.0, 9800.0, 10100.0, 10200.0, 10300.0],
     );
 
-    // 30 Hz subcarrier SNR (reference + variable combined)
-    let p30_var = rms_power(var_30);
-    let p30_ref = rms_power(ref_30);
-    let p30_min = p30_var.min(p30_ref);
-    let n30 = avg_tone_power(var_30, sample_rate, &[15.0, 20.0, 25.0, 35.0, 40.0, 45.0])
-        .min(avg_tone_power(
-            ref_30,
-            sample_rate,
-            &[15.0, 20.0, 25.0, 35.0, 40.0, 45.0],
-        ))
-        .max(1e-12);
-    let snr_30_db = 10.0 * ((p30_min + 1e-12) / n30).log10();
+    // Compare each channel's own tone/noise powers, then report the weaker
+    // SNR. Combining one channel's signal with the other's noise was optimistic
+    // and depended on their unrelated amplitude scales.
+    let noise_frequencies = &[15.0, 20.0, 25.0, 35.0, 40.0, 45.0];
+    let snr_30_db = tone_snr_db(var_30, sample_rate, 30.0, noise_frequencies).min(tone_snr_db(
+        ref_30,
+        sample_rate,
+        30.0,
+        noise_frequencies,
+    ));
 
-    // Correlation between var and ref 30 Hz signals (phase lock indicator)
-    let lock_score = phase_lock_score(var_30, ref_30);
+    // Relative phase stability, independent of the radial's value.
+    let lock_score = phase_lock_score(var_30, ref_30, sample_rate);
 
     // Circular variance of recent radials (lower = more stable)
     let radial_var = circular_variance(radial_history);
@@ -112,16 +110,6 @@ fn format_scientific(value: f64, decimals: usize) -> String {
 // ============================================================================
 // Power and Tone Measurement
 // ============================================================================
-
-/// Compute RMS (root mean square) power of a signal.
-///
-/// Power = mean(x^2)
-fn rms_power(signal: &[f64]) -> f64 {
-    if signal.is_empty() {
-        return 0.0;
-    }
-    signal.iter().map(|x| x * x).sum::<f64>() / signal.len() as f64
-}
 
 /// Compute the power of a specific frequency tone in a signal.
 ///
@@ -177,31 +165,58 @@ fn tone_snr_db(signal: &[f64], sample_rate: f64, tone_freq: f64, noise_freqs: &[
 
 /// Compute phase lock quality between variable and reference 30 Hz signals.
 ///
-/// Returns the normalized correlation (0.0 = no correlation, 1.0 = perfect alignment).
+/// Measure relative phase coherence across 0.2-second (six-cycle) subwindows.
 ///
-/// This measures how well the variable signal (which rotates at the aircraft's bearing)
-/// is synchronized with the reference signal. High lock quality indicates stable reception.
-fn phase_lock_score(var_30: &[f64], ref_30: &[f64]) -> f64 {
+/// The old absolute dot product returned |cos(radial)|, rating perfect 90/270
+/// degree signals as unlocked. Here unit relative-phase phasors are averaged,
+/// weighted by each channel's fraction of power at 30 Hz so noise and silence
+/// cannot obtain a high score merely by having an accidentally stable phase.
+/// This is a quality indicator, not a calibrated navigation-validity flag.
+fn phase_lock_score(var_30: &[f64], ref_30: &[f64], sample_rate: f64) -> f64 {
+    if !sample_rate.is_finite() || sample_rate < 60.0 {
+        return 0.0;
+    }
     let n = var_30.len().min(ref_30.len());
-    if n < 8 {
+    let window = (sample_rate / 5.0).round() as usize;
+    if n / window < 2 {
         return 0.0;
     }
 
-    let (mut dot, mut v2, mut r2) = (0.0, 0.0, 0.0);
-    for i in 0..n {
-        let v = var_30[i];
-        let r = ref_30[i];
-        dot += v * r;
-        v2 += v * v;
-        r2 += r * r;
+    let mut sum = num_complex::Complex::new(0.0, 0.0);
+    let mut count = 0;
+    for (v, r) in var_30[..n]
+        .chunks_exact(window)
+        .zip(ref_30[..n].chunks_exact(window))
+    {
+        let (vp, vq) = phase_and_purity(v, sample_rate);
+        let (rp, rq) = phase_and_purity(r, sample_rate);
+        let relative = vp * rp.conj();
+        if relative.norm() > 0.0 {
+            sum += relative / relative.norm() * (vq * rq).sqrt();
+        }
+        count += 1;
     }
+    (sum.norm() / count as f64).clamp(0.0, 1.0)
+}
 
-    let denom = (v2 * r2).sqrt();
-    if denom <= 1e-12 {
-        0.0
-    } else {
-        (dot.abs() / denom).clamp(0.0, 1.0)
+fn phase_and_purity(signal: &[f64], sample_rate: f64) -> (num_complex::Complex<f64>, f64) {
+    let mean = signal.iter().sum::<f64>() / signal.len() as f64;
+    let mut phasor = num_complex::Complex::new(0.0, 0.0);
+    let mut power = 0.0;
+    for (i, &x) in signal.iter().enumerate() {
+        let x = x - mean;
+        phasor += num_complex::Complex::from_polar(
+            x,
+            -2.0 * std::f64::consts::PI * 30.0 * i as f64 / sample_rate,
+        );
+        power += x * x;
     }
+    let purity = if power > 0.0 {
+        (2.0 * phasor.norm_sqr() / (signal.len() as f64 * power)).clamp(0.0, 1.0)
+    } else {
+        0.0
+    };
+    (phasor, purity)
 }
 
 /// Compute circular variance of a set of bearings/radials.
