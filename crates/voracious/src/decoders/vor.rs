@@ -13,7 +13,7 @@
 //! The [`VorDemodulator`] performs the following steps on each I/Q chunk:
 //!
 //! 1. **Frequency shifting**: Translates RF carrier to baseband (DC)
-//! 2. **Baseband filtering**: 200 kHz lowpass removes out-of-band RF noise
+//! 2. **Baseband filtering**: 20 kHz lowpass isolates the selected VOR channel
 //! 3. **AM demodulation**: Extracts baseband envelope via magnitude (|I² + Q²|)
 //! 4. **Audio filtering**: 20 kHz lowpass removes RF artifacts
 //! 5. **Decimation**: Reduces sample rate from 1.8 MSps to 48 kHz for efficient processing
@@ -53,9 +53,10 @@ use std::f64::consts::PI;
 /// VOR baseband lowpass filter cutoff frequency (Hz).
 ///
 /// Removes out-of-band RF noise before further signal processing.
-/// Typical range: 50–250 kHz for AM-modulated signals.
-/// Value chosen to preserve the 30 Hz variable signal and voice modulation.
-pub const VOR_BASEBAND_LPF_CUTOFF: f64 = 200_000.0;
+/// Preserve the 9960 Hz FM subcarrier and its sidebands while rejecting
+/// neighbouring VOR carriers before nonlinear AM envelope detection.
+/// Also permits native 384 kS/s recordings (the old 200 kHz cutoff did not).
+pub const VOR_BASEBAND_LPF_CUTOFF: f64 = 20_000.0;
 
 /// VOR baseband lowpass filter order.
 ///
@@ -197,7 +198,7 @@ use super::metrics;
 use super::morse;
 use crate::dsp_utils::{envelope, hilbert_transform};
 use desperado::dsp::filters::ButterworthFilter;
-use desperado::dsp::iir::filtfilt_lowpass;
+use desperado::dsp::iir::{filtfilt_bandpass, filtfilt_lowpass};
 
 /// Sample rate constants for VOR decoding
 pub const VOR_SAMPLE_RATE_1_8M: u32 = 1_800_000;
@@ -207,6 +208,8 @@ pub struct VorDemodulator {
     pub sample_rate: f64,
     audio_rate: f64,
     decim_factor: usize,
+    decim_phase: usize,
+    mixer_phase: f64,
 
     // Filters
     baseband_lpf: ButterworthFilter,
@@ -230,6 +233,8 @@ impl VorDemodulator {
             sample_rate: sample_rate_f,
             audio_rate,
             decim_factor,
+            decim_phase: 0,
+            mixer_phase: 0.0,
 
             baseband_lpf: ButterworthFilter::lowpass(
                 VOR_BASEBAND_LPF_CUTOFF,
@@ -306,16 +311,12 @@ impl VorDemodulator {
         }
 
         // 1. Frequency shift to baseband
-        let t_start = 0.0;
+        let phase_step = -2.0 * PI * freq_offset / self.sample_rate;
         let iq_shifted: Vec<Complex<f32>> = iq_samples
             .iter()
-            .enumerate()
-            .map(|(i, &sample)| {
-                let t = t_start + (i as f64 / self.sample_rate);
-                let shift = Complex::new(
-                    (-2.0 * PI * freq_offset * t).cos() as f32,
-                    (-2.0 * PI * freq_offset * t).sin() as f32,
-                );
+            .map(|&sample| {
+                let shift = Complex::from_polar(1.0, self.mixer_phase as f32);
+                self.mixer_phase = (self.mixer_phase + phase_step).rem_euclid(2.0 * PI);
                 sample * shift
             })
             .collect();
@@ -326,20 +327,31 @@ impl VorDemodulator {
         // 3. AM demodulation from carrier envelope
         let am_signal: Vec<f64> = iq_filtered.iter().map(|c| c.norm() as f64).collect();
 
-        // Remove DC from AM envelope before audio filtering
-        let am_mean = am_signal.iter().sum::<f64>() / am_signal.len() as f64;
-        let am_centered: Vec<f64> = am_signal.iter().map(|x| x - am_mean).collect();
+        // 4. Audio lowpass filter. Keep DC here: subtracting each chunk's mean
+        // introduces boundary steps and changes the 30 Hz signal for short chunks.
+        // The downstream AC/subcarrier extraction rejects the carrier DC.
+        let audio = self.audio_lpf.filter(&am_signal);
 
-        // 4. Audio lowpass filter
-        let audio = self.audio_lpf.filter(&am_centered);
-
-        // 5. Decimate to audio rate
-        let audio_decimated = decimate(&audio, self.decim_factor);
+        // 5. Decimate on a single sample grid across all calls (including chunks
+        // shorter than the decimation factor).
+        let audio_decimated = self.decimate_audio(&audio);
 
         // 6 & 7. Extract subcarriers and 30 Hz components
         let (var_30, ref_30) = self.extract_subcarriers_and_30hz(&audio_decimated);
 
         (var_30, ref_30, audio_decimated)
+    }
+
+    fn decimate_audio(&mut self, audio: &[f64]) -> Vec<f64> {
+        let first = (self.decim_factor - self.decim_phase) % self.decim_factor;
+        let output = audio
+            .iter()
+            .skip(first)
+            .step_by(self.decim_factor)
+            .copied()
+            .collect();
+        self.decim_phase = (self.decim_phase + audio.len()) % self.decim_factor;
+        output
     }
 
     /// Extract subcarrier signals and their 30 Hz modulation from audio samples.
@@ -447,13 +459,6 @@ impl VorDemodulator {
         let (var_30, ref_30) = self.extract_subcarriers_and_30hz(audio_samples);
         (var_30, ref_30, audio_samples.to_vec())
     }
-}
-
-fn decimate(input: &[f64], factor: usize) -> Vec<f64> {
-    if factor <= 1 {
-        return input.to_vec();
-    }
-    input.iter().step_by(factor).copied().collect()
 }
 
 /// Calculate VOR radial from phase difference using FFT
@@ -704,16 +709,16 @@ pub fn decode_morse_ident(
         return (None, Vec::new(), Vec::new());
     }
 
-    // VOR-specific processing: bandpass + Hilbert envelope + lowpass
-    // Python-proven path: bandpass + Hilbert envelope + aggressive lowpass around 1020 Hz
-    // Use FIR bandpass (reliable) + IIR lowpass with zero-phase filtering for envelope
-    let mut bpf = ButterworthFilter::bandpass(
+    // Morse is decoded from a buffered window, so zero-phase filtering is
+    // appropriate here. The old 65-tap FIR at ~48 kHz was too short to isolate
+    // a 200 Hz ident band and admitted nearby audio/noise into the envelope.
+    let tone = filtfilt_bandpass(
+        audio,
         VOR_MORSE_BPF_LOW,
         VOR_MORSE_BPF_HIGH,
         sample_rate,
         VOR_MORSE_BPF_ORDER,
     );
-    let tone = bpf.filter(audio);
     let analytic = hilbert_transform(&tone);
     let env_raw = envelope(&analytic);
 
