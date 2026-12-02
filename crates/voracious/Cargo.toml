@@ -27,6 +27,8 @@ chrono = "0.4"
 tinyaudio = "0.1"
 crossbeam-channel = "0.5"
 hound = "3.5"
+crc32fast = "1"
+zstd = "0.14"
 
 [features]
 soapy = ["desperado/soapy"]

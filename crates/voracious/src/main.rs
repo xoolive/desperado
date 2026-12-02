@@ -8,28 +8,27 @@ use voracious::{IqFormat, VorSource, WavIlsLocalizerSource, WavVorSource};
 #[command(name = "voracious")]
 #[command(about = "VOR/ILS signal decoder for aviation navigation", long_about = None)]
 struct Cli {
-    /// I/Q sample file path or SDR URI (rtlsdr://, airspy://, soapy://)
+    /// Recording (.raw/.iq/.sdriq, optionally .zst), WAV audio, or SDR URI
     input: PathBuf,
 
-    /// Sample rate in Hz (auto-detected from gqrx filename/URI when possible)
-    #[arg(short, long)]
+    /// Sample rate in Hz (e.g. 384k); inferred from recording metadata/URI
+    #[arg(short, long, value_parser = parse_sample_rate)]
     sample_rate: Option<u32>,
 
-    /// I/Q format for file inputs (cu8, cs8, cs16, cf32)
-    /// gqrx files are always cf32, rtlsdr files are always cu8
-    #[arg(short, long, default_value = "cf32")]
-    format: String,
-
-    /// VOR frequency in MHz (required unless --ils-freq is specified)
+    /// Raw I/Q format override (otherwise inferred; cf32 for unknown raw files)
     #[arg(short, long)]
+    format: Option<IqFormat>,
+
+    /// VOR frequency: 116M, 116MHz, or legacy bare MHz (116)
+    #[arg(short, long, value_parser = parse_frequency_mhz)]
     vor_freq: Option<f64>,
 
-    /// ILS frequency in MHz (required unless --vor-freq is specified)
-    #[arg(long)]
+    /// ILS frequency: e.g. 108.8M (legacy bare MHz also accepted)
+    #[arg(long, value_parser = parse_frequency_mhz)]
     ils_freq: Option<f64>,
 
-    /// SDR center frequency in MHz (auto-detected from gqrx filename/URI when possible)
-    #[arg(short, long)]
+    /// RF center override: e.g. 114.647M; inferred from metadata/URI otherwise
+    #[arg(short, long, value_parser = parse_frequency_mhz)]
     center_freq: Option<f64>,
 
     /// Window size in seconds for radial calculation (VOR only)
@@ -67,9 +66,11 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let input_str = cli.input.to_string_lossy();
     let is_wav = input_str.ends_with(".wav") || input_str.ends_with(".WAV");
-    let is_device_uri = input_str.starts_with("rtlsdr://")
-        || input_str.starts_with("airspy://")
-        || input_str.starts_with("soapy://");
+    let is_device_uri = voracious::device_uri::is_device_uri(&input_str);
+
+    if cli.audio && is_wav && cli.ils_freq.is_some() {
+        return Err("--audio is not supported for ILS WAV inputs".into());
+    }
 
     // Setup audio output if enabled via --audio flag
     let audio_output = if cli.audio {
@@ -80,21 +81,12 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             voracious::audio::AUDIO_RATE * 2 // 2 seconds for live sources
         };
 
-        match voracious::audio::AudioOutput::new(buffer_size) {
-            Some(audio) => {
-                eprintln!(
-                    "Audio output enabled at {} Hz (mono)",
-                    voracious::audio::AUDIO_RATE
-                );
-                Some(audio)
-            }
-            None => {
-                eprintln!(
-                    "Warning: Could not initialize audio output (no soundcard or permission denied)"
-                );
-                None
-            }
-        }
+        let audio = voracious::audio::AudioOutput::open(buffer_size, is_file_source)?;
+        eprintln!(
+            "Morse audio enabled on default output at {} Hz (mono)",
+            voracious::audio::AUDIO_RATE
+        );
+        Some(audio)
     } else {
         None
     };
@@ -111,98 +103,29 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
             )?;
 
             for result in source {
-                match result {
-                    Ok(frame) => {
-                        let json = serde_json::to_string(&frame)?;
-                        println!("{}", json);
-                    }
-                    Err(e) => {
-                        eprintln!("Error reading WAV: {}", e);
-                        break;
-                    }
-                }
+                println!("{}", serde_json::to_string(&result?)?);
             }
             return Ok(());
         } else if let Some(vor_freq) = cli.vor_freq {
-            let source = WavVorSource::new(
+            let mut source = WavVorSource::new(
                 &cli.input,
                 vor_freq,
                 cli.window,
                 cli.morse_window,
                 cli.debug_morse,
             )?;
+            if let Some(audio) = audio_output {
+                source.set_audio_output(audio);
+            }
 
             for result in source {
-                match result {
-                    Ok(radial) => {
-                        let json = serde_json::to_string(&radial)?;
-                        println!("{}", json);
-                    }
-                    Err(e) => {
-                        eprintln!("Error reading WAV: {}", e);
-                        break;
-                    }
-                }
+                println!("{}", serde_json::to_string(&result?)?);
             }
             return Ok(());
         }
     }
 
-    // Can be convenient to infer sample rate and center frequency from gqrx filenames
-    let inferred = infer_gqrx_metadata(&cli.input);
-
-    // For SDR URIs, also attempt to infer from URI parameters
-    let sample_rate = cli
-        .sample_rate
-        .or_else(|| {
-            if is_device_uri {
-                infer_uri_u32_param(&input_str, &["rate", "sample_rate"])
-            } else {
-                None
-            }
-        })
-        .or_else(|| inferred.as_ref().map(|m| m.sample_rate_hz))
-        .unwrap_or(1_800_000);
-
-    // For center frequency, we prioritize CLI > URI > gqrx filename > default.
-    // This is because the center frequency is critical for correct decoding,
-    // and it's safer to require explicit specification if it can't be reliably
-    // inferred.
-    let nav_freq = cli.vor_freq.or(cli.ils_freq).unwrap(); // Already validated above
-    let center_freq = match cli
-        .center_freq
-        .or_else(|| {
-            if is_device_uri {
-                infer_uri_f64_param(&input_str, &["freq", "frequency"])
-            } else {
-                None
-            }
-        })
-        .or_else(|| inferred.as_ref().map(|m| m.center_freq_mhz))
-    {
-        Some(v) => v,
-        None if is_device_uri => nav_freq,
-        None => {
-            eprintln!(
-                "Missing --center-freq and could not infer from filename. \
-Use --center-freq explicitly or provide a gqrx file named like gqrx_*_<centerHz>_<sampleRate>_fc.raw"
-            );
-            std::process::exit(1);
-        }
-    };
-
-    // gqrx files are always complex float
-    // rtlsdr files are always complex uint8 (cu8)
-    let iq_format = match cli.format.parse::<IqFormat>() {
-        Ok(v) => v,
-        Err(_) => {
-            eprintln!(
-                "Invalid format: {}. Use cu8, cs8, cs16, or cf32",
-                cli.format
-            );
-            std::process::exit(1);
-        }
-    };
+    let (sample_rate, center_freq, iq_format) = resolve_iq_settings(&cli)?;
 
     // Route to VOR or ILS decoder
     if let Some(vor_freq) = cli.vor_freq {
@@ -224,16 +147,7 @@ Use --center-freq explicitly or provide a gqrx file named like gqrx_*_<centerHz>
         }
 
         for result in source {
-            match result {
-                Ok(radial) => {
-                    let json = serde_json::to_string(&radial)?;
-                    println!("{}", json);
-                }
-                Err(e) => {
-                    eprintln!("Error reading samples: {}", e);
-                    break;
-                }
-            }
+            println!("{}", serde_json::to_string(&result?)?);
         }
     } else {
         // ILS Localizer I/Q mode
@@ -256,16 +170,7 @@ Use --center-freq explicitly or provide a gqrx file named like gqrx_*_<centerHz>
         }
 
         for result in source {
-            match result {
-                Ok(frame) => {
-                    let json = serde_json::to_string(&frame)?;
-                    println!("{}", json);
-                }
-                Err(e) => {
-                    eprintln!("Error reading samples: {}", e);
-                    break;
-                }
-            }
+            println!("{}", serde_json::to_string(&result?)?);
         }
     }
 
@@ -295,29 +200,73 @@ fn infer_uri_f64_param(uri: &str, keys: &[&str]) -> Option<f64> {
         .map(|hz| hz / 1e6)
 }
 
-#[derive(Debug, Clone, Copy)]
-struct GqrxMeta {
-    center_freq_mhz: f64,
-    sample_rate_hz: u32,
+/// Normalize explicit SI/Hz values to the library's MHz API. Bare numbers keep
+/// the historical MHz meaning; suffixes never use a magnitude heuristic.
+fn parse_frequency_mhz(input: &str) -> Result<f64, String> {
+    let value = match input.trim().parse::<f64>() {
+        Ok(mhz) => mhz,
+        Err(_) => desperado::parse_si_value::<f64>(input).map_err(|e| e.to_string())? / 1e6,
+    };
+    if !value.is_finite() || value <= 0.0 || value * 1e6 > u32::MAX as f64 {
+        return Err("Frequency must be positive, finite, and fit in u32 Hz".into());
+    }
+    Ok(value)
 }
 
-fn infer_gqrx_metadata(path: &std::path::Path) -> Option<GqrxMeta> {
-    let name = path.file_name()?.to_str()?;
-    if !name.starts_with("gqrx_") || !name.ends_with("_fc.raw") {
-        return None;
+fn parse_sample_rate(input: &str) -> Result<u32, String> {
+    let rate = desperado::parse_si_value::<u32>(input).map_err(|e| e.to_string())?;
+    if rate == 0 {
+        return Err("Sample rate must be positive".into());
     }
-
-    let stem = name.strip_suffix("_fc.raw")?;
-    let parts: Vec<&str> = stem.split('_').collect();
-    if parts.len() < 5 {
-        return None;
-    }
-
-    let center_hz: u64 = parts.get(parts.len() - 2)?.parse().ok()?;
-    let sample_rate_hz: u32 = parts.last()?.parse().ok()?;
-
-    Some(GqrxMeta {
-        center_freq_mhz: center_hz as f64 / 1e6,
-        sample_rate_hz,
-    })
+    Ok(rate)
 }
+
+fn resolve_iq_settings(cli: &Cli) -> Result<(u32, f64, IqFormat), Box<dyn std::error::Error>> {
+    let input = cli.input.to_string_lossy();
+    let live = voracious::device_uri::is_device_uri(&input);
+    let native = voracious::sdriq::is_sdriq(&cli.input);
+    let header = if native {
+        Some(voracious::sdriq::SdriqHeader::from_path(&cli.input)?)
+    } else {
+        None
+    };
+    if native && cli.format.is_some() {
+        return Err(
+            "--format applies only to raw files; SDRIQ format is defined by its header".into(),
+        );
+    }
+    let meta = desperado::capture::parse_capture_filename(&cli.input);
+    let rate = cli
+        .sample_rate
+        .or_else(|| {
+            live.then(|| infer_uri_u32_param(&input, &["rate", "sample_rate"]))
+                .flatten()
+        })
+        .or_else(|| header.map(|h| h.sample_rate_hz))
+        .or_else(|| meta.and_then(|m| m.sample_rate_hz))
+        .unwrap_or(1_800_000);
+    // Guard the existing fixed filter passbands instead of letting malformed
+    // metadata trigger a cutoff assertion deep inside the DSP.
+    if cli.vor_freq.is_some() && rate < 48_000 {
+        return Err("I/Q sample rate must be at least 48k for the navigation passbands".into());
+    }
+    let nav = cli
+        .vor_freq
+        .or(cli.ils_freq)
+        .ok_or("Select a VOR or ILS frequency")?;
+    let center = cli.center_freq
+        .or_else(|| live.then(|| infer_uri_f64_param(&input, &["freq", "frequency"])).flatten())
+        .or_else(|| header.map(|h| h.center_freq_hz as f64 / 1e6))
+        .or_else(|| meta.and_then(|m| m.center_freq_hz).map(|hz| hz as f64 / 1e6))
+        .or_else(|| live.then_some(nav))
+        .ok_or("Missing RF center: use --center-freq (e.g. 116M) or a recognized recording name/header")?;
+    let format = cli
+        .format
+        .or_else(|| meta.and_then(|m| m.format))
+        .unwrap_or(IqFormat::Cf32);
+    Ok((rate, center, format))
+}
+
+#[cfg(test)]
+#[path = "cli_tests.rs"]
+mod tests;

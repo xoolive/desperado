@@ -3710,6 +3710,7 @@ dependencies = [
  "biquad",
  "chrono",
  "clap 4.6.10",
+ "crc32fast",
  "crossbeam-channel",
  "desperado",
  "futures",
@@ -3721,6 +3722,7 @@ dependencies = [
  "thiserror 2.0.21",
  "tinyaudio",
  "tokio",
+ "zstd",
 ]
 
 [[package]]

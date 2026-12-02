@@ -37,16 +37,13 @@
 use std::io;
 use std::path::Path;
 
-use desperado::{IqFormat, IqSource as BaseIqSource};
+use super::input::IqInput;
+use desperado::IqFormat;
 
 use crate::audio::AudioOutput;
-use crate::decoders::{
-    VOR_MORSE_AUDIO_BPF_HIGH, VOR_MORSE_AUDIO_BPF_LOW, VOR_MORSE_AUDIO_BPF_ORDER, VorDemodulator,
-    VorProcessor, VorRadial, metrics,
-};
-use crate::device_uri::{build_device_source, is_device_uri};
+use crate::decoders::{VorDemodulator, VorProcessor, VorRadial, metrics};
+use crate::device_uri::is_device_uri;
 use crate::timestamp_helpers::{resolve_file_start_unix, unix_now_seconds};
-use desperado::dsp::filters::ButterworthFilter;
 
 const DEFAULT_CHUNK_SAMPLES: usize = 262_144;
 
@@ -56,7 +53,7 @@ enum TimestampBase {
 }
 
 pub struct VorSource {
-    source: BaseIqSource,
+    source: IqInput,
     demodulator: VorDemodulator,
     vor_frequency: f64,
     center_frequency: f64,
@@ -65,7 +62,6 @@ pub struct VorSource {
     window_clip_count: usize,
     timestamp_base: TimestampBase,
     audio_output: Option<AudioOutput>,
-    morse_bpf: ButterworthFilter,
     processor: VorProcessor,
 }
 
@@ -85,33 +81,24 @@ impl VorSource {
         let input = path_ref.to_string_lossy().to_string();
         let center_freq_hz = (center_freq_mhz * 1e6).round() as u32;
         let is_live = is_device_uri(&input);
-        let source = if is_live {
-            build_device_source(&input, center_freq_hz, sample_rate)?
-        } else {
-            BaseIqSource::from_file(
-                path_ref,
-                center_freq_hz,
-                sample_rate,
-                DEFAULT_CHUNK_SAMPLES,
-                format,
-            )
-            .map_err(|e| io::Error::other(e.to_string()))?
-        };
+        let source = IqInput::open(
+            path_ref,
+            center_freq_hz,
+            sample_rate,
+            DEFAULT_CHUNK_SAMPLES,
+            format,
+        )?;
         let timestamp_base = if is_live {
             TimestampBase::LiveWallClock
         } else {
-            TimestampBase::FileStartUnix(resolve_file_start_unix(path_ref)?)
+            TimestampBase::FileStartUnix(match source.start_unix() {
+                Some(start) => start,
+                None => resolve_file_start_unix(path_ref)?,
+            })
         };
 
         let demodulator = VorDemodulator::new(sample_rate);
         let audio_rate = demodulator.audio_rate();
-
-        let morse_bpf = ButterworthFilter::bandpass(
-            VOR_MORSE_AUDIO_BPF_LOW,
-            VOR_MORSE_AUDIO_BPF_HIGH,
-            audio_rate,
-            VOR_MORSE_AUDIO_BPF_ORDER,
-        );
 
         let processor = VorProcessor::new(
             window_seconds,
@@ -130,7 +117,6 @@ impl VorSource {
             window_clip_count: 0,
             timestamp_base,
             audio_output: None,
-            morse_bpf,
             processor,
         })
     }
@@ -149,7 +135,7 @@ impl Iterator for VorSource {
             let samples = match self.source.next() {
                 Some(Ok(s)) if s.is_empty() => return None,
                 Some(Ok(s)) => s,
-                Some(Err(e)) => return Some(Err(io::Error::other(e.to_string()))),
+                Some(Err(e)) => return Some(Err(e)),
                 None => return None,
             };
 
@@ -166,12 +152,10 @@ impl Iterator for VorSource {
             let (var_30, ref_30, audio) = self.demodulator.demodulate(&samples, freq_offset);
 
             // Stream audio to output if enabled
-            if let Some(ref audio_out) = self.audio_output {
-                let filtered_audio = self.morse_bpf.filter(&audio);
-                for sample in filtered_audio {
-                    let normalized = (sample / 0.5).clamp(-1.0, 1.0) as f32;
-                    let _ = audio_out.send(normalized);
-                }
+            if let Some(ref mut audio_out) = self.audio_output
+                && let Err(e) = audio_out.write_morse(&audio, self.demodulator.audio_rate())
+            {
+                return Some(Err(e));
             }
 
             self.sample_count += samples.len();
