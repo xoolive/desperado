@@ -19,14 +19,17 @@ pub fn unix_now_seconds() -> f64 {
 }
 
 /// Resolve the start time of a file (in Unix seconds) from:
-/// 1. GQRX filename pattern (`gqrx_YYYYMMDD_HHMMSS_*`)
+/// 1. Recognized capture filename with a UTC start (GQRX, RTL-SDR, Airspy)
 /// 2. File creation time
 /// 3. File modification time
 ///
 /// Returns an error if none of the above succeed.
 pub fn resolve_file_start_unix(path: &Path) -> Result<f64, io::Error> {
-    if let Some(ts) = parse_gqrx_start_unix(path) {
-        return Ok(ts);
+    if let Some(start) = desperado::capture::parse_capture_filename(path).and_then(|m| m.start) {
+        return start
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs_f64())
+            .map_err(io::Error::other);
     }
 
     let meta = std::fs::metadata(path)?;

@@ -23,17 +23,16 @@ use std::collections::HashMap;
 use std::io;
 use std::path::Path;
 
-use desperado::{IqFormat, IqSource as BaseIqSource};
+use super::input::IqInput;
+use desperado::IqFormat;
 
 use crate::audio::AudioOutput;
 use crate::decoders::ils_loc::{
-    ILS_MORSE_AUDIO_BPF_HIGH, ILS_MORSE_AUDIO_BPF_LOW, ILS_MORSE_AUDIO_BPF_ORDER, IlsFrame,
-    IlsLocalizerDemodulator, IlsMorseCandidate, IlsMorseDebugInfo, compute_ddm,
+    IlsFrame, IlsLocalizerDemodulator, IlsMorseCandidate, IlsMorseDebugInfo, compute_ddm,
 };
 use crate::decoders::metrics;
-use crate::device_uri::{build_device_source, is_device_uri};
+use crate::device_uri::is_device_uri;
 use crate::timestamp_helpers::{resolve_file_start_unix, unix_now_seconds};
-use desperado::dsp::filters::ButterworthFilter;
 
 const DEFAULT_CHUNK_SAMPLES: usize = 262_144;
 
@@ -44,7 +43,7 @@ enum TimestampBase {
 
 /// Iterator that reads raw I/Q data and emits decoded [`IlsFrame`] measurements.
 pub struct IlsLocalizerSource {
-    source: BaseIqSource,
+    source: IqInput,
     demodulator: IlsLocalizerDemodulator,
     ils_frequency: f64,
     center_frequency: f64,
@@ -63,7 +62,6 @@ pub struct IlsLocalizerSource {
     current_ident: Option<String>,
     debug_morse: bool,
     all_tokens_history: Vec<String>,
-    morse_bpf: ButterworthFilter,
     audio_output: Option<AudioOutput>,
 }
 
@@ -95,36 +93,26 @@ impl IlsLocalizerSource {
         let center_freq_hz = (center_freq_mhz * 1e6).round() as u32;
         let is_live = is_device_uri(&input);
 
-        let source = if is_live {
-            build_device_source(&input, center_freq_hz, sample_rate)?
-        } else {
-            BaseIqSource::from_file(
-                path_ref,
-                center_freq_hz,
-                sample_rate,
-                DEFAULT_CHUNK_SAMPLES,
-                format,
-            )
-            .map_err(|e| io::Error::other(e.to_string()))?
-        };
-
+        let source = IqInput::open(
+            path_ref,
+            center_freq_hz,
+            sample_rate,
+            DEFAULT_CHUNK_SAMPLES,
+            format,
+        )?;
         let timestamp_base = if is_live {
             TimestampBase::LiveWallClock
         } else {
-            TimestampBase::FileStartUnix(resolve_file_start_unix(path_ref)?)
+            TimestampBase::FileStartUnix(match source.start_unix() {
+                Some(start) => start,
+                None => resolve_file_start_unix(path_ref)?,
+            })
         };
 
         let demodulator = IlsLocalizerDemodulator::new(sample_rate);
         let audio_rate = demodulator.audio_rate();
         let window_samples = (window_seconds * audio_rate).round() as usize;
         let morse_window_samples = (morse_window_seconds * audio_rate).round() as usize;
-
-        let morse_bpf = ButterworthFilter::bandpass(
-            ILS_MORSE_AUDIO_BPF_LOW,
-            ILS_MORSE_AUDIO_BPF_HIGH,
-            audio_rate,
-            ILS_MORSE_AUDIO_BPF_ORDER,
-        );
 
         Ok(Self {
             source,
@@ -142,7 +130,6 @@ impl IlsLocalizerSource {
             current_ident: None,
             debug_morse,
             all_tokens_history: Vec::new(),
-            morse_bpf,
             audio_output: None,
         })
     }
@@ -161,7 +148,7 @@ impl Iterator for IlsLocalizerSource {
             let samples = match self.source.next() {
                 Some(Ok(s)) if s.is_empty() => return None,
                 Some(Ok(s)) => s,
-                Some(Err(e)) => return Some(Err(io::Error::other(e.to_string()))),
+                Some(Err(e)) => return Some(Err(e)),
                 None => return None,
             };
 
@@ -176,14 +163,10 @@ impl Iterator for IlsLocalizerSource {
             self.morse_audio_buf.extend(&audio);
 
             // Stream filtered audio samples to soundcard if audio output is enabled
-            if let Some(ref audio_out) = self.audio_output {
-                let filtered_audio = self.morse_bpf.filter(&audio);
-                // Normalize to f32 range [-1.0, 1.0] and send to audio output
-                // Normalize based on typical signal envelope (mean ~0.5)
-                for sample in filtered_audio {
-                    let normalized = (sample / 0.5).clamp(-1.0, 1.0) as f32;
-                    let _ = audio_out.send(normalized);
-                }
+            if let Some(ref mut audio_out) = self.audio_output
+                && let Err(e) = audio_out.write_morse(&audio, self.demodulator.audio_rate())
+            {
+                return Some(Err(e));
             }
 
             if self.audio_buf.len() >= self.window_samples {

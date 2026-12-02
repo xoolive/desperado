@@ -24,15 +24,11 @@ use num_complex::Complex;
 use rustfft::FftPlanner;
 
 use crate::audio::AudioOutput;
-use crate::decoders::{
-    VOR_MORSE_AUDIO_BPF_HIGH, VOR_MORSE_AUDIO_BPF_LOW, VOR_MORSE_AUDIO_BPF_ORDER, VorProcessor,
-    VorRadial, calculate_radial, metrics,
-};
+use crate::decoders::{VorProcessor, VorRadial, calculate_radial, metrics};
 use crate::sources::common::{
     extract_vor_30hz_modulation, extract_vor_reference_subcarrier_envelope,
     extract_vor_variable_subcarrier_envelope,
 };
-use desperado::dsp::filters::ButterworthFilter;
 
 /// Iterator that reads a WAV audio file and emits [`VorRadial`] measurements.
 ///
@@ -55,9 +51,7 @@ pub struct WavVorSource {
     var_30hz_full: Vec<f64>,
     ref_30hz_full: Vec<f64>,
 
-    // Filter for Morse audio output
-    morse_bpf: ButterworthFilter,
-
+    // Position in the recording for windowed analysis and playback.
     pos: usize,
     processor: VorProcessor,
     audio_output: Option<AudioOutput>,
@@ -106,13 +100,6 @@ impl WavVorSource {
         let ref_centered: Vec<f64> = env_ref.iter().map(|x| x - ref_mean).collect();
         let ref_30hz_full = extract_vor_30hz_modulation(&ref_centered);
 
-        let morse_bpf = ButterworthFilter::bandpass(
-            VOR_MORSE_AUDIO_BPF_LOW,
-            VOR_MORSE_AUDIO_BPF_HIGH,
-            sample_rate,
-            VOR_MORSE_AUDIO_BPF_ORDER,
-        );
-
         let processor = VorProcessor::new(
             window_seconds,
             morse_window_seconds,
@@ -128,7 +115,6 @@ impl WavVorSource {
             window_samples,
             var_30hz_full,
             ref_30hz_full,
-            morse_bpf,
             pos: 0,
             processor,
             audio_output: None,
@@ -154,12 +140,10 @@ impl Iterator for WavVorSource {
         let chunk = self.samples[self.pos..end].to_vec(); // Clone for processing
 
         // Stream filtered audio samples to output if enabled
-        if let Some(ref audio_out) = self.audio_output {
-            let filtered_audio = self.morse_bpf.filter(&chunk);
-            for sample in filtered_audio {
-                let clamped = sample.clamp(-1.0, 1.0) as f32;
-                let _ = audio_out.send(clamped);
-            }
+        if let Some(ref mut audio_out) = self.audio_output
+            && let Err(e) = audio_out.write_morse(&chunk, audio_rate)
+        {
+            return Some(Err(e));
         }
 
         self.pos = end;
