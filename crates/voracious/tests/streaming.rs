@@ -186,3 +186,38 @@ fn lock_rejects_silence_noise_and_changing_phase() {
     assert!(lock(&noise, &noise) < 0.1);
     assert_eq!(lock(&reference[..100], &reference[..100]), 0.0);
 }
+
+/// A synthetic VOR audio: 30 Hz AM, a subcarrier at `subcarrier` Hz
+/// frequency-modulated by 30 Hz with a ±480 Hz deviation, white noise.
+fn vor_audio(subcarrier: f64, rate: f64, seconds: f64) -> Vec<f64> {
+    let mut state = 0x9e37_79b9_7f4a_7c15u64;
+    (0..(rate * seconds) as usize)
+        .map(|i| {
+            let t = i as f64 / rate;
+            let fm = (TAU * subcarrier * t + 16.0 * (TAU * 30.0 * t).sin()).cos();
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            let noise = state as f64 / u64::MAX as f64 - 0.5;
+            0.3 * (TAU * 30.0 * t).cos() + 0.3 * fm + 0.05 * noise
+        })
+        .collect()
+}
+
+/// The 9960 Hz SNR measures the subcarrier's whole band: the same with the
+/// subcarrier at 9960 Hz or 10 Hz off (BIG, OCK), where a single bin at
+/// 9960 Hz read −20 dB.
+#[test]
+fn subcarrier_snr_does_not_depend_on_its_exact_frequency() {
+    let rate = 48_000.0;
+    let snr = |f: f64| {
+        let audio = vor_audio(f, rate, 3.0);
+        compute_signal_quality(None, &audio, &audio, &audio, rate, 1, &[]).snr_9960hz_db
+    };
+    let (centred, off) = (snr(9960.0), snr(9970.0));
+    assert!(centred > 20.0, "SNR {centred} dB for a clean subcarrier");
+    assert!(
+        (centred - off).abs() < 1.0,
+        "SNR {centred} dB at 9960 Hz, {off} dB at 9970 Hz"
+    );
+}

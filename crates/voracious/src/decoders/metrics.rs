@@ -5,7 +5,7 @@
 //!
 //! # Metrics Computed
 //!
-//! - **SNR at 9960 Hz:** Signal-to-noise ratio of the main VOR identification tone
+//! - **SNR at 9960 Hz:** Signal-to-noise ratio of the reference subcarrier, over its whole band
 //! - **SNR at 30 Hz:** Signal-to-noise ratio of the reference/variable 30 Hz subcarrier
 //! - **Phase Lock Quality:** Stability and purity of the relative 30 Hz phase
 //! - **Radial Variance:** Circular variance of measured radial headings (stability indicator)
@@ -47,13 +47,8 @@ pub fn compute_signal_quality(
     window_iq_count: usize,
     radial_history: &[f64],
 ) -> SignalQualityMetrics {
-    // VOR identification tone at 9960 Hz with noise bands above/below
-    let snr_9960_db = tone_snr_db(
-        audio,
-        sample_rate,
-        9960.0,
-        &[9600.0, 9700.0, 9800.0, 10100.0, 10200.0, 10300.0],
-    );
+    // The 9960 Hz reference subcarrier, over its whole band.
+    let snr_9960_db = subcarrier_snr_db(audio, sample_rate);
 
     // Compare each channel's own tone/noise powers, then report the weaker
     // SNR. Combining one channel's signal with the other's noise was optimistic
@@ -153,6 +148,53 @@ fn avg_tone_power(signal: &[f64], sample_rate: f64, freqs: &[f64]) -> f64 {
 /// Compute SNR in dB for a specific tone against noise at other frequencies.
 ///
 /// SNR = 10 * log10(P_signal / P_noise)
+/// SNR of the 9960 Hz reference subcarrier, from its whole band.
+///
+/// The subcarrier is frequency-modulated by 30 Hz with a ±480 Hz deviation
+/// (index 16): its power is spread over lines 30 Hz apart, the centre one
+/// holding about 3 %. Its frequency is 9960 Hz ± 1 % (BIG and OCK: about
+/// 9970 Hz). A single bin at 9960 Hz against fixed probes therefore read the
+/// luck of the line grid (−20 dB on clean BIG/OCK signals). Here: the power
+/// in 9360–10560 Hz (deviation, tolerance, a few more lines), less the noise
+/// expected there, against that noise, its density measured in 6000–8500 Hz
+/// and 11500–14000 Hz (above voice and ident, below the 20 kHz audio filter).
+fn subcarrier_snr_db(audio: &[f64], sample_rate: f64) -> f64 {
+    const SIGNAL: (f64, f64) = (9360.0, 10560.0);
+    const NOISE: [(f64, f64); 2] = [(6000.0, 8500.0), (11500.0, 14000.0)];
+    let n = audio.len();
+    if n < 1024 || sample_rate / 2.0 < NOISE[1].1 {
+        return f64::NAN;
+    }
+    let mean = audio.iter().sum::<f64>() / n as f64;
+    let mut buffer: Vec<rustfft::num_complex::Complex<f64>> = audio
+        .iter()
+        .enumerate()
+        .map(|(i, &x)| {
+            // Hann window: the strong 30 Hz and ident lines leak less.
+            let w = 0.5 - 0.5 * (2.0 * std::f64::consts::PI * i as f64 / (n - 1) as f64).cos();
+            rustfft::num_complex::Complex::new((x - mean) * w, 0.0)
+        })
+        .collect();
+    rustfft::FftPlanner::new()
+        .plan_fft_forward(n)
+        .process(&mut buffer);
+    let bin = |f: f64| (f * n as f64 / sample_rate).round() as usize;
+    let power = |(lo, hi): (f64, f64)| -> (f64, usize) {
+        let (a, b) = (bin(lo), bin(hi));
+        (buffer[a..b].iter().map(|z| z.norm_sqr()).sum(), b - a)
+    };
+    let (noise, noise_bins) = NOISE
+        .iter()
+        .map(|&band| power(band))
+        .fold((0.0, 0), |(p, k), (q, m)| (p + q, k + m));
+    let (signal, signal_bins) = power(SIGNAL);
+    let expected_noise = noise / noise_bins.max(1) as f64 * signal_bins as f64;
+    if expected_noise <= 0.0 {
+        return f64::NAN;
+    }
+    10.0 * ((signal - expected_noise).max(expected_noise * 1e-3) / expected_noise).log10()
+}
+
 fn tone_snr_db(signal: &[f64], sample_rate: f64, tone_freq: f64, noise_freqs: &[f64]) -> f64 {
     let p_sig = tone_power(signal, sample_rate, tone_freq).max(1e-12);
     let p_noise = avg_tone_power(signal, sample_rate, noise_freqs).max(1e-12);
