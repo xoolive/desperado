@@ -214,13 +214,15 @@ pub struct VorDemodulator {
     // Filters
     baseband_lpf: ButterworthFilter,
     audio_lpf: ButterworthFilter,
-    var_sub_bpf: ButterworthFilter,
     ref_sub_bpf: ButterworthFilter,
     var_30_lpf: ButterworthFilter,
     ref_30_lpf: ButterworthFilter,
 
     // State for phase continuity
     last_ref_phase: Option<f64>,
+    /// The carrier level (DC of the AM envelope), tracked across calls so
+    /// that the 30 Hz variable signal has no steps at chunk boundaries.
+    am_dc: Option<f64>,
 }
 
 impl VorDemodulator {
@@ -248,13 +250,6 @@ impl VorDemodulator {
                 VOR_AUDIO_LPF_ORDER,
             ),
 
-            var_sub_bpf: ButterworthFilter::bandpass(
-                VOR_VAR_SUB_BPF_LOW,
-                VOR_VAR_SUB_BPF_HIGH,
-                audio_rate,
-                VOR_VAR_SUB_BPF_ORDER,
-            ),
-
             ref_sub_bpf: ButterworthFilter::bandpass(
                 VOR_REF_SUB_BPF_LOW,
                 VOR_REF_SUB_BPF_HIGH,
@@ -274,6 +269,7 @@ impl VorDemodulator {
             ),
 
             last_ref_phase: None,
+            am_dc: None,
         }
     }
 
@@ -295,7 +291,7 @@ impl VorDemodulator {
     /// # Returns
     ///
     /// A tuple of:
-    /// - `variable_30hz`: Envelope of the 30 Hz variable signal (AM subcarrier)
+    /// - `variable_30hz`: The 30 Hz amplitude modulation of the carrier
     /// - `reference_30hz`: Phase signal from the 30 Hz reference (FM subcarrier)
     /// - `audio_samples`: Full AM envelope decimated to audio rate
     ///
@@ -366,7 +362,7 @@ impl VorDemodulator {
     /// # Returns
     ///
     /// A tuple of:
-    /// - `variable_30hz`: Envelope of the 30 Hz variable signal (AM subcarrier)
+    /// - `variable_30hz`: The 30 Hz amplitude modulation of the carrier
     /// - `reference_30hz`: Phase signal from the 30 Hz reference (FM subcarrier)
     ///
     /// Both outputs are at the audio rate. Returns empty vectors if input is empty.
@@ -375,21 +371,29 @@ impl VorDemodulator {
             return (Vec::new(), Vec::new());
         }
 
-        // Extract subcarriers (bandpass filtered at audio rate)
-        let var_sub = self.var_sub_bpf.filter(audio);
+        // Reference subcarrier (bandpass filtered at audio rate)
         let ref_sub = self.ref_sub_bpf.filter(audio);
-
-        // Variable: AM demodulation (envelope)
-        let var_analytic = hilbert_transform(&var_sub);
-        let var_envelope = envelope(&var_analytic);
-
-        // Remove DC from variable signal
-        if var_envelope.is_empty() || ref_sub.is_empty() {
+        if ref_sub.is_empty() {
             return (Vec::new(), Vec::new());
         }
 
-        let var_envelope_mean = var_envelope.iter().sum::<f64>() / var_envelope.len() as f64;
-        let var_centered: Vec<f64> = var_envelope.iter().map(|x| x - var_envelope_mean).collect();
+        // Variable: the 30 Hz amplitude modulation of the carrier itself, the
+        // AM audio at 30 Hz (as `calculate_radial_vortrack` uses it). The
+        // envelope of the 9960 Hz subcarrier, used before, is flat but for
+        // the filter's ripple as the FM sweeps it: 60 Hz, no 30 Hz.
+        // The carrier level is removed by a slow tracker (time constant 0.5 s).
+        let alpha = 1.0 / (0.5 * self.audio_rate);
+        let mut dc = self
+            .am_dc
+            .unwrap_or_else(|| audio.iter().sum::<f64>() / audio.len() as f64);
+        let var_centered: Vec<f64> = audio
+            .iter()
+            .map(|&x| {
+                dc += (x - dc) * alpha;
+                x - dc
+            })
+            .collect();
+        self.am_dc = Some(dc);
         let var_30 = self.var_30_lpf.filter(&var_centered);
 
         // Reference: FM demodulation of subcarrier

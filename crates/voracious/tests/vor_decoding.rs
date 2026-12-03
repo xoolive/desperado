@@ -280,3 +280,42 @@ fn test_morse_returns_none_for_silence() {
     );
     assert!(tokens.is_empty(), "expected no tokens from silence");
 }
+
+/// The 30 Hz signals given to the quality metrics are the ones the radial
+/// comes from: on ARL, a clean station, the variable 30 Hz (the carrier's
+/// amplitude modulation) and the reference (FM on the 9960 Hz subcarrier)
+/// are pure and phase-locked. The envelope of the subcarrier, used before
+/// as the variable signal, has no 30 Hz (lock about 0.02).
+#[test]
+#[ignore]
+#[cfg(feature = "test-fixtures")]
+fn test_arl_quality_metrics_lock() {
+    use voracious::decoders::{VorDemodulator, compute_signal_quality};
+
+    let audio = load_f32(&fixture_path(ARL_STEM, "audio"));
+    let mut demod = VorDemodulator::new(1_800_000);
+    // Streamed in 100 ms chunks, as from an SDR; quality over the 3rd–6th second.
+    let (mut var_30, mut ref_30) = (Vec::new(), Vec::new());
+    for chunk in audio[..(AUDIO_RATE as usize) * 6].chunks((AUDIO_RATE / 10.0) as usize) {
+        let (v, r, _) = demod.demodulate_audio(chunk);
+        var_30.extend(v);
+        ref_30.extend(r);
+    }
+    let start = (AUDIO_RATE as usize) * 3;
+    let quality = compute_signal_quality(
+        None,
+        &[],
+        &var_30[start..],
+        &ref_30[start..],
+        AUDIO_RATE,
+        1,
+        &[],
+    );
+    let lock: f64 = quality.lock_quality.parse().unwrap();
+    assert!(lock > 0.9, "ARL lock quality {lock} should be near 1");
+    assert!(
+        quality.snr_30hz_db > 25.0,
+        "ARL 30 Hz SNR {} dB should be high",
+        quality.snr_30hz_db
+    );
+}
