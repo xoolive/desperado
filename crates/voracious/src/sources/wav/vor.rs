@@ -24,35 +24,28 @@ use num_complex::Complex;
 use rustfft::FftPlanner;
 
 use crate::audio::AudioOutput;
-use crate::decoders::{VorProcessor, VorRadial, calculate_radial, metrics};
-use crate::sources::common::{
-    extract_vor_30hz_modulation, extract_vor_reference_subcarrier_envelope,
-    extract_vor_variable_subcarrier_envelope,
-};
+use crate::decoders::{VorDemodulator, VorProcessor, VorRadial, metrics};
 
 /// Iterator that reads a WAV audio file and emits [`VorRadial`] measurements.
 ///
-/// The WAV must be mono PCM containing AM-demodulated VOR audio (typically from GQRX).
-///
-/// # SOS Whole-File Pre-computation
-///
-/// This source pre-computes SOS-filtered signals on the entire file using zero-phase
-/// filtfilt (forward+backward filtering). This provides optimal signal quality for batch
-/// processing, trading initialization time for perfect phase response.
+/// The WAV must be mono PCM (16-bit) or float (32-bit) containing
+/// AM-demodulated VOR audio: GQRX's AM recordings, or the audio voracious
+/// keeps for each VOR (`--wav`). It is decoded as the I/Q path decodes its
+/// audio, in 0.1 s chunks: the same demodulator (variable 30 Hz from the
+/// AM, reference from the 9960 Hz subcarrier), the same radial estimate,
+/// metrics and Morse ident, so that a kept WAV gives the radials it was
+/// recorded with.
 pub struct WavVorSource {
     /// Raw audio samples (bipolar, normalised to −1..+1).
     samples: Vec<f64>,
     sample_rate: f64,
     timestamp_base: f64,
     vor_frequency: f64,
-    window_samples: usize,
-
-    // Pre-computed SOS-filtered 30 Hz components (whole-file with zero-phase filtfilt)
-    var_30hz_full: Vec<f64>,
-    ref_30hz_full: Vec<f64>,
+    chunk_samples: usize,
 
     // Position in the recording for windowed analysis and playback.
     pos: usize,
+    demodulator: VorDemodulator,
     processor: VorProcessor,
     audio_output: Option<AudioOutput>,
 }
@@ -73,6 +66,12 @@ impl WavVorSource {
     ) -> Result<Self, io::Error> {
         let path_ref = path.as_ref();
         let (raw_samples, sample_rate) = read_wav_mono(path_ref)?;
+        if sample_rate < 24_000.0 {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("{sample_rate} Hz is too low for the 9960 Hz subcarrier"),
+            ));
+        }
 
         // Normalize by maximum amplitude
         let max_amp = raw_samples.iter().map(|x| x.abs()).fold(0.0f64, f64::max);
@@ -85,25 +84,11 @@ impl WavVorSource {
         let (samples, _carrier) = demod_real_if(&normalized_samples, sample_rate);
 
         let timestamp_base = parse_wav_start_unix(path_ref).unwrap_or_else(unix_now_seconds);
-        let window_samples = (window_seconds * sample_rate).round() as usize;
-
-        // Pre-compute SOS-filtered 30 Hz components using whole-file zero-phase filtfilt
-        let env_var = extract_vor_variable_subcarrier_envelope(&samples);
-        let env_ref = extract_vor_reference_subcarrier_envelope(&samples);
-
-        // Remove DC and extract 30 Hz components
-        let var_mean = env_var.iter().sum::<f64>() / env_var.len() as f64;
-        let var_centered: Vec<f64> = env_var.iter().map(|x| x - var_mean).collect();
-        let var_30hz_full = extract_vor_30hz_modulation(&var_centered);
-
-        let ref_mean = env_ref.iter().sum::<f64>() / env_ref.len() as f64;
-        let ref_centered: Vec<f64> = env_ref.iter().map(|x| x - ref_mean).collect();
-        let ref_30hz_full = extract_vor_30hz_modulation(&ref_centered);
-
+        let demodulator = VorDemodulator::new(sample_rate.round() as u32);
         let processor = VorProcessor::new(
             window_seconds,
             morse_window_seconds,
-            sample_rate,
+            demodulator.audio_rate(),
             debug_morse,
         );
 
@@ -112,10 +97,9 @@ impl WavVorSource {
             sample_rate,
             timestamp_base,
             vor_frequency: vor_freq_mhz,
-            window_samples,
-            var_30hz_full,
-            ref_30hz_full,
+            chunk_samples: ((sample_rate / 10.0) as usize).max(1),
             pos: 0,
+            demodulator,
             processor,
             audio_output: None,
         })
@@ -131,62 +115,37 @@ impl Iterator for WavVorSource {
     type Item = Result<VorRadial, io::Error>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        if self.pos >= self.samples.len() {
-            return None;
+        while self.pos < self.samples.len() {
+            let end = (self.pos + self.chunk_samples).min(self.samples.len());
+            let chunk = &self.samples[self.pos..end];
+            self.pos = end;
+
+            if let Some(ref mut audio_out) = self.audio_output
+                && let Err(e) = audio_out.write_morse(chunk, self.sample_rate)
+            {
+                return Some(Err(e));
+            }
+
+            let (var_30, ref_30, audio) = self.demodulator.demodulate_audio(chunk);
+            if !self.processor.accumulate(&audio, &var_30, &ref_30) {
+                continue;
+            }
+            let timestamp = self.timestamp_base + self.pos as f64 / self.sample_rate;
+            if let Some(output) =
+                self.processor
+                    .emit(timestamp, None, self.pos, self.demodulator.audio_rate())
+            {
+                return Some(Ok(VorRadial::new(
+                    metrics::round_decimals(timestamp, 5),
+                    metrics::round_decimals(output.radial, 2),
+                    self.vor_frequency,
+                )
+                .with_quality(output.signal_quality)
+                .with_ident(output.ident)
+                .with_morse_debug(output.morse_debug)));
+            }
         }
-
-        let audio_rate = self.sample_rate;
-        let end = (self.pos + self.window_samples).min(self.samples.len());
-        let chunk = self.samples[self.pos..end].to_vec(); // Clone for processing
-
-        // Stream filtered audio samples to output if enabled
-        if let Some(ref mut audio_out) = self.audio_output
-            && let Err(e) = audio_out.write_morse(&chunk, audio_rate)
-        {
-            return Some(Err(e));
-        }
-
-        self.pos = end;
-
-        if chunk.is_empty() {
-            return None;
-        }
-
-        // Extract pre-computed 30 Hz components for this window
-        let var_30 = self.var_30hz_full[..end.min(self.var_30hz_full.len())].to_vec();
-        let ref_30 = self.ref_30hz_full[..end.min(self.ref_30hz_full.len())].to_vec();
-
-        // Accumulate into processor (needed for signal quality metrics)
-        self.processor.accumulate(&chunk, &var_30, &ref_30);
-
-        let elapsed = self.pos as f64 / self.sample_rate;
-        let timestamp = self.timestamp_base + elapsed;
-
-        // Calculate radial using FFT-based method on clean SOS-filtered 30 Hz signals
-        if let Some(radial_deg) = calculate_radial(&var_30, &ref_30, audio_rate) {
-            // Build output with calculated radial and metrics
-            let signal_quality = metrics::compute_signal_quality(
-                None,
-                &chunk,
-                &var_30,
-                &ref_30,
-                audio_rate,
-                self.pos,
-                &[], // No radial history for now
-            );
-
-            let vor_radial = VorRadial::new(
-                metrics::round_decimals(timestamp, 5),
-                metrics::round_decimals(radial_deg, 2),
-                self.vor_frequency,
-            )
-            .with_quality(signal_quality);
-
-            Some(Ok(vor_radial))
-        } else {
-            // Not enough data yet, continue
-            self.next()
-        }
+        None
     }
 }
 
@@ -208,20 +167,33 @@ fn read_wav_mono<P: AsRef<Path>>(path: P) -> Result<(Vec<f64>, f64), io::Error> 
     }
 
     let sample_rate = spec.sample_rate as f64;
-    let samples: Result<Vec<f64>, _> = reader
-        .into_samples::<i16>()
-        .map(|s| {
-            s.map(|sample| sample as f64 / 32768.0)
-                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))
-        })
-        .collect();
-
-    let samples = samples?;
+    let invalid = |e: hound::Error| io::Error::new(io::ErrorKind::InvalidData, e.to_string());
+    let samples: Vec<f64> = match (spec.sample_format, spec.bits_per_sample) {
+        // voracious' own (`--wav`): 32-bit float.
+        (hound::SampleFormat::Float, 32) => reader
+            .into_samples::<f32>()
+            .map(|s| s.map(f64::from).map_err(invalid))
+            .collect::<Result<_, _>>()?,
+        (hound::SampleFormat::Int, 16) => reader
+            .into_samples::<i16>()
+            .map(|s| s.map(|x| x as f64 / 32768.0).map_err(invalid))
+            .collect::<Result<_, _>>()?,
+        (format, bits) => {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                format!("unsupported WAV: {bits}-bit {format:?}"),
+            ));
+        }
+    };
     Ok((samples, sample_rate))
 }
 
-/// Parse UTC timestamp from WAV filename (e.g., "114.850_2024-10-24_10-32-28.wav").
+/// Parse UTC timestamp from WAV filename: GQRX's and voracious'
+/// `gqrx_20251107_182558_116000000.wav`, or `114.850_2024-10-24_10-32-28.wav`.
 fn parse_wav_start_unix<P: AsRef<Path>>(path: P) -> Option<f64> {
+    if let Some(start) = crate::timestamp_helpers::parse_gqrx_start_unix(path.as_ref()) {
+        return Some(start);
+    }
     let filename = path.as_ref().file_name()?.to_string_lossy();
     let name_without_ext = filename.split('.').next()?;
     let parts: Vec<&str> = name_without_ext.split('_').collect();
@@ -279,6 +251,12 @@ fn demod_real_if(samples: &[f64], sample_rate: f64) -> (Vec<f64>, Option<f64>) {
 
     let threshold_linear = median_power * 100.0; // 20 dB above median
     if peak_power < threshold_linear || median_power == 0.0 {
+        return (samples.to_vec(), None);
+    }
+    // The VOR's own lines are not a carrier: the 1020 Hz ident, the 9960 Hz
+    // subcarrier (±480 Hz deviation, ±1 %).
+    let peak_hz = peak_bin as f64 * bin_hz;
+    if (900.0..=1150.0).contains(&peak_hz) || (9300.0..=10700.0).contains(&peak_hz) {
         return (samples.to_vec(), None);
     }
 

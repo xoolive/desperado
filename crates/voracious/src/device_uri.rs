@@ -31,6 +31,25 @@ pub fn build_device_source(
     BaseIqSource::from_device_config(config).map_err(|e| io::Error::other(e.to_string()))
 }
 
+/// The URI with its frequency and sample rate set to these, replacing any
+/// given (a receiver reopened at another rate or centre).
+pub fn with_tuning(uri: &str, center_freq_hz: u32, sample_rate: u32) -> String {
+    let (base, query) = uri.split_once('?').unwrap_or((uri, ""));
+    let kept: Vec<&str> = query
+        .split('&')
+        .filter(|p| {
+            let key = p.split('=').next().unwrap_or("");
+            !p.is_empty() && !matches!(key, "freq" | "frequency" | "rate" | "sample_rate")
+        })
+        .collect();
+    let mut params = vec![
+        format!("freq={center_freq_hz}"),
+        format!("rate={sample_rate}"),
+    ];
+    params.extend(kept.into_iter().map(String::from));
+    format!("{base}?{}", params.join("&"))
+}
+
 /// Add missing frequency and sample rate to device URI query string.
 fn ensure_tuning_query(uri: &str, center_freq_hz: u32, sample_rate: u32) -> String {
     let has_query = uri.contains('?');

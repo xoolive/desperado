@@ -52,10 +52,43 @@ voracious samples.cf32 \
     --window 3.0
 ```
 
+### Several VORs from one capture
+
+Every VOR within the captured band can be decoded from the same samples:
+repeat `-v`. All radials go to standard output, each line with its
+`frequency_mhz`.
+
+```bash
+# BIG and OCK, 200 kHz apart, from one 384 kS/s recording
+voracious sdriq_20201123_134336_115200000_384000_s24in32.sdriq -v 115.1M -v 115.3M
+```
+
+A VOR must lie within 0.47 × the sample rate of the centre, less the
+channel's 20 kHz (1.8 MS/s: ±826 kHz). Live, without `--center-freq`, the
+centre is placed between the VORs, and for an RTL-SDR at least 30 kHz from
+any of them (its DC spike). `--audio` plays the first VOR's ident;
+`--audio 115.3M` another.
+
+### Keeping each VOR's signal
+
+```bash
+voracious rtlsdr:// -v 115.1M -v 115.3M --jsonl kept --wav kept --iq kept
+```
+
+| Flag | File, per VOR | Size |
+|------|---------------|------|
+| `--jsonl DIR` | `vor_<date>_<time>_<freq>.jsonl`: the radials, flushed line by line | ~100 kB/h |
+| `--wav DIR` | `gqrx_<date>_<time>_<freq>.wav`: the AM audio, 32-bit float, ~48 kHz | ~700 MB/h |
+| `--iq DIR` | `gqrx_<date>_<time>_<freq>_<rate>_fc.raw`: the I/Q around the VOR (±20 kHz), decimated to ≥ 48 kS/s by an integer factor | ~1.4 GB/h |
+
+Times are UTC, of the first sample kept. Both the WAV and the I/Q read back
+with `-v` and give the radials they were recorded with (same timestamps;
+WAV identical, I/Q within a few tenths of a degree).
+
 ### Decode from a live SDR
 
 ```bash
-# RTL-SDR (center frequency defaults to VOR frequency)
+# RTL-SDR (centre placed 30 kHz off the VOR, away from the DC spike)
 voracious rtlsdr:// --vor-freq 114.85
 
 # Airspy device 0
@@ -69,13 +102,15 @@ voracious "soapy://driver=rtlsdr?freq=114.85M&rate=1.8M" --vor-freq 114.85
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--vor-freq` | required | VOR station frequency in MHz |
+| `--vor-freq` | required | VOR station frequency (`116M`, or bare MHz); repeat for several |
 | `--center-freq` | auto | SDR center frequency in MHz (inferred from gqrx filenames) |
 | `--sample-rate` | 1800000 | Sample rate in Hz |
 | `--format` | cf32 | I/Q format: `cu8`, `cs8`, `cs16`, `cf32` |
 | `--window` | 3.0 | Radial calculation window in seconds |
 | `--morse-window` | 15.0 | Audio buffer size for Morse decoding in seconds |
 | `--debug-morse` | off | Include Morse decode attempt details in JSON output |
+| `--audio [FREQ]` | off | Play a VOR's audio (the first, or FREQ) |
+| `--jsonl`, `--wav`, `--iq` | off | Keep each VOR's radials, audio, I/Q in DIR (one directory) |
 
 Feature flags (all enabled by default):
 
@@ -149,6 +184,29 @@ for result in source {
     }
 }
 ```
+
+### Several VORs, controlled while running
+
+`VorReceiver` runs on its own thread: VORs can be added or removed, the gain
+set and the SDR retuned without interrupting the samples; a new sample rate
+reopens the device (about a second without samples, files reopened).
+
+```rust
+use voracious::receiver::{DumpOptions, ReceiverConfig, ReceiverEvent, VorReceiver};
+
+let config = ReceiverConfig::new("rtlsdr://", 1_800_000, 115.2);
+let receiver = VorReceiver::start(config, vec![(115.1, DumpOptions::none())], |event| {
+    if let ReceiverEvent::Radial(radial) = event {
+        println!("{} {:.1}°", radial.frequency_mhz, radial.radial_deg);
+    }
+})?;
+receiver.add_vor(115.3, DumpOptions::none())?;
+receiver.set_gain(desperado::Gain::Manual(30.0))?;
+receiver.stop();
+```
+
+`VorChannels` is the decoding alone (I/Q chunks in, radials out), for
+callers with their own source.
 
 ## Architecture
 

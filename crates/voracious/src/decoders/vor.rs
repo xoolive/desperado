@@ -302,8 +302,21 @@ impl VorDemodulator {
         iq_samples: &[Complex<f32>],
         freq_offset: f64,
     ) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
+        let (var_30, ref_30, audio, _) = self.demodulate_channel(iq_samples, freq_offset);
+        (var_30, ref_30, audio)
+    }
+
+    /// As [`demodulate`](Self::demodulate), also returning the channel's
+    /// baseband: the I/Q samples shifted to the VOR and lowpass filtered
+    /// (±20 kHz), at the input sample rate, ready to be decimated and kept.
+    #[allow(clippy::type_complexity)]
+    pub fn demodulate_channel(
+        &mut self,
+        iq_samples: &[Complex<f32>],
+        freq_offset: f64,
+    ) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<Complex<f32>>) {
         if iq_samples.is_empty() {
-            return (Vec::new(), Vec::new(), Vec::new());
+            return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
         }
 
         // 1. Frequency shift to baseband
@@ -335,7 +348,7 @@ impl VorDemodulator {
         // 6 & 7. Extract subcarriers and 30 Hz components
         let (var_30, ref_30) = self.extract_subcarriers_and_30hz(&audio_decimated);
 
-        (var_30, ref_30, audio_decimated)
+        (var_30, ref_30, audio_decimated, iq_filtered)
     }
 
     fn decimate_audio(&mut self, audio: &[f64]) -> Vec<f64> {
