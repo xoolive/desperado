@@ -60,6 +60,11 @@ fn check_roundtrip(name: &str, data: &[u8]) {
     let row: serde_json::Value = serde_json::from_slice(&a.stdout).unwrap();
     assert_eq!(row["timestamp"], 1606139019.0);
     assert_eq!(row["frequency_mhz"], 115.2);
+    // These are silent inputs: even an unavailable SNR must remain numeric
+    // and deserialize through the same public type emitted by the CLI.
+    assert_eq!(row["signal_quality"]["snr_9960hz_db"], -30.0);
+    let decoded: voracious::VorRadial = serde_json::from_slice(&a.stdout).unwrap();
+    assert_eq!(decoded.signal_quality.unwrap().snr_9960hz_db, -30.0);
 }
 
 #[test]
