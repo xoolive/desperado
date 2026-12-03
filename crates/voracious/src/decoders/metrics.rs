@@ -145,9 +145,6 @@ fn avg_tone_power(signal: &[f64], sample_rate: f64, freqs: &[f64]) -> f64 {
     sum / freqs.len() as f64
 }
 
-/// Compute SNR in dB for a specific tone against noise at other frequencies.
-///
-/// SNR = 10 * log10(P_signal / P_noise)
 /// SNR of the 9960 Hz reference subcarrier, from its whole band.
 ///
 /// The subcarrier is frequency-modulated by 30 Hz with a ±480 Hz deviation
@@ -158,14 +155,22 @@ fn avg_tone_power(signal: &[f64], sample_rate: f64, freqs: &[f64]) -> f64 {
 /// in 9360–10560 Hz (deviation, tolerance, a few more lines), less the noise
 /// expected there, against that noise, its density measured in 6000–8500 Hz
 /// and 11500–14000 Hz (above voice and ident, below the 20 kHz audio filter).
+///
+/// The result is always finite. The existing −30 dB floor also represents an
+/// unavailable estimate (short/unsupported input, zero noise power, or invalid
+/// numeric data), keeping the public numeric JSON field round-trippable.
 fn subcarrier_snr_db(audio: &[f64], sample_rate: f64) -> f64 {
+    const FLOOR_DB: f64 = -30.0;
     const SIGNAL: (f64, f64) = (9360.0, 10560.0);
     const NOISE: [(f64, f64); 2] = [(6000.0, 8500.0), (11500.0, 14000.0)];
     let n = audio.len();
-    if n < 1024 || sample_rate / 2.0 < NOISE[1].1 {
-        return f64::NAN;
+    if n < 1024 || !sample_rate.is_finite() || sample_rate / 2.0 < NOISE[1].1 {
+        return FLOOR_DB;
     }
     let mean = audio.iter().sum::<f64>() / n as f64;
+    if !mean.is_finite() {
+        return FLOOR_DB;
+    }
     let mut buffer: Vec<rustfft::num_complex::Complex<f64>> = audio
         .iter()
         .enumerate()
@@ -189,12 +194,19 @@ fn subcarrier_snr_db(audio: &[f64], sample_rate: f64) -> f64 {
         .fold((0.0, 0), |(p, k), (q, m)| (p + q, k + m));
     let (signal, signal_bins) = power(SIGNAL);
     let expected_noise = noise / noise_bins.max(1) as f64 * signal_bins as f64;
-    if expected_noise <= 0.0 {
-        return f64::NAN;
+    if expected_noise <= 0.0 || !expected_noise.is_finite() || !signal.is_finite() {
+        return FLOOR_DB;
     }
-    10.0 * ((signal - expected_noise).max(expected_noise * 1e-3) / expected_noise).log10()
+    let snr =
+        10.0 * ((signal - expected_noise).max(expected_noise * 1e-3) / expected_noise).log10();
+    if snr.is_finite() {
+        snr.max(FLOOR_DB)
+    } else {
+        FLOOR_DB
+    }
 }
 
+/// Compute tone SNR in dB against noise at other frequencies.
 fn tone_snr_db(signal: &[f64], sample_rate: f64, tone_freq: f64, noise_freqs: &[f64]) -> f64 {
     let p_sig = tone_power(signal, sample_rate, tone_freq).max(1e-12);
     let p_noise = avg_tone_power(signal, sample_rate, noise_freqs).max(1e-12);

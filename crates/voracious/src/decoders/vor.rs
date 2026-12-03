@@ -648,6 +648,8 @@ pub struct VorRadial {
 pub struct SignalQualityMetrics {
     pub clipping_ratio: String,
     pub snr_30hz_db: f64,
+    /// Reference-subcarrier band SNR in dB. Always finite: −30 dB is the
+    /// conservative floor, also used when an estimate is unavailable.
     pub snr_9960hz_db: f64,
     pub lock_quality: String,
     pub radial_variance: String,
