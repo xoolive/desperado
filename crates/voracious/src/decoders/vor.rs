@@ -18,7 +18,7 @@
 //! 4. **Audio filtering**: 20 kHz lowpass removes RF artifacts
 //! 5. **Decimation**: Reduces sample rate from 1.8 MSps to 48 kHz for efficient processing
 //! 6. **Subcarrier extraction**:
-//!    - Variable subcarrier: 9–11 kHz bandpass, then AM demodulation via Hilbert envelope
+//!    - Variable 30 Hz: the carrier's amplitude modulation, its level tracked and removed
 //!    - Reference subcarrier: 9.5–10.5 kHz bandpass, then FM demodulation via phase tracking
 //! 7. **30 Hz extraction**: 100 Hz lowpass filters both signals to isolate the 30 Hz modulation
 //!
@@ -481,6 +481,14 @@ pub fn calculate_radial(var_30: &[f64], ref_30: &[f64], sample_rate: f64) -> Opt
     Some(((phi_var - phi_ref).to_degrees() + 360.0) % 360.0)
 }
 
+/// The radial over `signal`, as the circular mean of the per-sample phase
+/// difference between the 30 Hz reference and variable signals.
+///
+/// The phase difference is noisy sample to sample and keeps crossing ±180°.
+/// Averaging it as an unwrapped angle (as vortrack did) let any noise-made
+/// full turn add 360° for the rest of the window, shifting the result by
+/// 360° times the remaining fraction: radials off by tens to hundreds of
+/// degrees on clean signals. Summing unit vectors is immune to such turns.
 pub fn calculate_radial_vortrack(signal: &[f64], sample_rate: f64) -> Option<f64> {
     if signal.len() < sample_rate as usize {
         return None;
@@ -491,9 +499,7 @@ pub fn calculate_radial_vortrack(signal: &[f64], sample_rate: f64) -> Option<f64
     let mut flt_f = VortrackFilter::default();
 
     let mut phase = 0.0f64;
-    let mut sum = 0.0f64;
-    let mut uw = 0.0f64;
-    let mut prev_a = 0.0f64;
+    let mut sum = Complex::new(0.0f64, 0.0);
     let mut prev_fmcar = Complex::new(0.0, 0.0);
     let mut n: isize = -((sample_rate / 10.0) as isize);
 
@@ -530,26 +536,18 @@ pub fn calculate_radial_vortrack(signal: &[f64], sample_rate: f64) -> Option<f64
 
         let a = (sig30 * ref30.conj()).arg() + phase_bias;
 
+        // After the filters' first 0.1 s.
         if n > 0 {
-            if (a - prev_a) > PI {
-                uw -= 2.0 * PI;
-            }
-            if (a - prev_a) < -PI {
-                uw += 2.0 * PI;
-            }
-            sum += a + uw;
+            sum += Complex::from_polar(1.0, a);
         }
-        prev_a = a;
         n += 1;
     }
 
-    if n <= 0 {
+    if n <= 0 || sum.norm() == 0.0 {
         return None;
     }
 
-    let mut avg = (180.0 / PI) * (sum / n as f64);
-    avg = avg.rem_euclid(360.0);
-    Some(avg)
+    Some(sum.arg().to_degrees().rem_euclid(360.0))
 }
 
 fn normalize_signal(signal: &[f64]) -> Vec<f64> {

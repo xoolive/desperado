@@ -319,3 +319,36 @@ fn test_arl_quality_metrics_lock() {
         quality.snr_30hz_db
     );
 }
+
+/// A burst of noise in a window must not shift the radial: the phase
+/// difference turns freely during the burst, and an unwrapped average kept
+/// each full turn as +360° for the rest of the window (TOU, BIG and OCK
+/// recordings: radials off by tens to hundreds of degrees with clean
+/// signals). The circular mean is unaffected.
+#[test]
+#[ignore]
+#[cfg(feature = "test-fixtures")]
+fn test_arl_vortrack_noise_burst() {
+    let audio = load_f32(&fixture_path(ARL_STEM, "audio"));
+    let window = (AUDIO_RATE * 3.0) as usize;
+    let clean = &audio[..window];
+    let reference = calculate_radial_vortrack(clean, AUDIO_RATE).unwrap();
+
+    let rms = (clean.iter().map(|x| x * x).sum::<f64>() / window as f64).sqrt();
+    // Deterministic white noise over 0.6 s, from 1.2 s, ten times the signal.
+    let mut state = 0x2545_f491_4f6c_dd1du64;
+    let mut noisy = clean.to_vec();
+    let (from, to) = ((AUDIO_RATE * 1.2) as usize, (AUDIO_RATE * 1.8) as usize);
+    for x in &mut noisy[from..to] {
+        state ^= state << 13;
+        state ^= state >> 7;
+        state ^= state << 17;
+        *x = (state as f64 / u64::MAX as f64 - 0.5) * 2.0 * 10.0 * rms * 3f64.sqrt();
+    }
+    let radial = calculate_radial_vortrack(&noisy, AUDIO_RATE).unwrap();
+    let error = ((radial - reference + 540.0) % 360.0 - 180.0).abs();
+    assert!(
+        error < 3.0,
+        "radial {radial:.1}° with a noise burst, {reference:.1}° without"
+    );
+}
