@@ -2,7 +2,8 @@
 
 use clap::Parser;
 use std::path::PathBuf;
-use voracious::{IqFormat, VorSource, WavIlsLocalizerSource, WavVorSource};
+use voracious::receiver::{DumpOptions, MultiVorSource, ReceiverConfig, plan_center};
+use voracious::{IqFormat, WavIlsLocalizerSource, WavVorSource};
 
 #[derive(Parser)]
 #[command(name = "voracious")]
@@ -19,9 +20,11 @@ struct Cli {
     #[arg(short, long)]
     format: Option<IqFormat>,
 
-    /// VOR frequency: 116M, 116MHz, or legacy bare MHz (116)
+    /// VOR frequency: 116M, 116MHz, or legacy bare MHz (116). Repeat for
+    /// several VORs in the captured band (`-v 115.1M -v 115.3M`): one line
+    /// per radial, each with its `frequency_mhz`, all on standard output.
     #[arg(short, long, value_parser = parse_frequency_mhz)]
-    vor_freq: Option<f64>,
+    vor_freq: Vec<f64>,
 
     /// ILS frequency: e.g. 108.8M (legacy bare MHz also accepted)
     #[arg(long, value_parser = parse_frequency_mhz)]
@@ -43,37 +46,81 @@ struct Cli {
     #[arg(long)]
     debug_morse: bool,
 
-    /// Enable audio output to soundcard (streams demodulated audio)
-    #[arg(long)]
-    audio: bool,
+    /// Play a VOR's Morse ident on the soundcard: the first VOR, or the one
+    /// given (`--audio 115.3M`)
+    #[arg(long, num_args = 0..=1, value_parser = parse_frequency_mhz)]
+    audio: Option<Option<f64>>,
+
+    /// Keep each VOR's radials in DIR (`vor_<date>_<time>_<freq>.jsonl`)
+    #[arg(long, value_name = "DIR")]
+    jsonl: Option<PathBuf>,
+
+    /// Keep each VOR's AM audio in DIR (`gqrx_<date>_<time>_<freq>.wav`,
+    /// readable again with `-v`)
+    #[arg(long, value_name = "DIR")]
+    wav: Option<PathBuf>,
+
+    /// Keep each VOR's I/Q, decimated to about 50 kS/s around it, in DIR
+    /// (`gqrx_<date>_<time>_<freq>_<rate>_fc.raw`, readable again)
+    #[arg(long, value_name = "DIR")]
+    iq: Option<PathBuf>,
+}
+
+impl Cli {
+    /// The dump directories, per kind; one directory if they agree.
+    fn dumps(&self) -> Result<DumpOptions, String> {
+        let dirs: Vec<&PathBuf> = [&self.jsonl, &self.wav, &self.iq]
+            .into_iter()
+            .flatten()
+            .collect();
+        let Some(first) = dirs.first() else {
+            return Ok(DumpOptions::none());
+        };
+        if dirs.iter().any(|d| d != first) {
+            return Err("--jsonl, --wav and --iq must name the same directory".into());
+        }
+        Ok(DumpOptions {
+            directory: (*first).clone(),
+            jsonl: self.jsonl.is_some(),
+            wav: self.wav.is_some(),
+            iq: self.iq.is_some(),
+        })
+    }
 }
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
 
     // Validate that exactly one of --vor-freq or --ils-freq is specified
-    match (cli.vor_freq, cli.ils_freq) {
-        (Some(_), Some(_)) => {
+    match (cli.vor_freq.is_empty(), cli.ils_freq) {
+        (false, Some(_)) => {
             eprintln!("Error: specify either --vor-freq or --ils-freq, not both");
             std::process::exit(1);
         }
-        (None, None) => {
+        (true, None) => {
             eprintln!("Error: specify either --vor-freq or --ils-freq");
             std::process::exit(1);
         }
         _ => {}
     }
+    let dumps = cli.dumps()?;
 
     let input_str = cli.input.to_string_lossy();
     let is_wav = input_str.ends_with(".wav") || input_str.ends_with(".WAV");
     let is_device_uri = voracious::device_uri::is_device_uri(&input_str);
 
-    if cli.audio && is_wav && cli.ils_freq.is_some() {
+    if cli.audio.is_some() && is_wav && cli.ils_freq.is_some() {
         return Err("--audio is not supported for ILS WAV inputs".into());
+    }
+    if is_wav && cli.vor_freq.len() > 1 {
+        return Err("a WAV holds one VOR's audio: give one -v".into());
+    }
+    if (is_wav || cli.ils_freq.is_some()) && !dumps.is_empty() {
+        return Err("--jsonl, --wav and --iq apply to VORs from I/Q recordings or SDRs".into());
     }
 
     // Setup audio output if enabled via --audio flag
-    let audio_output = if cli.audio {
+    let audio_output = if cli.audio.is_some() {
         let is_file_source = !is_device_uri;
         let buffer_size = if is_file_source {
             voracious::audio::AUDIO_RATE * 4 // 4 seconds for file playback
@@ -106,7 +153,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
                 println!("{}", serde_json::to_string(&result?)?);
             }
             return Ok(());
-        } else if let Some(vor_freq) = cli.vor_freq {
+        } else if let Some(&vor_freq) = cli.vor_freq.first() {
             let mut source = WavVorSource::new(
                 &cli.input,
                 vor_freq,
@@ -128,26 +175,26 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let (sample_rate, center_freq, iq_format) = resolve_iq_settings(&cli)?;
 
     // Route to VOR or ILS decoder
-    if let Some(vor_freq) = cli.vor_freq {
-        // VOR I/Q mode
-        let mut source = VorSource::new(
-            cli.input,
-            sample_rate,
-            iq_format,
-            vor_freq,
-            center_freq,
-            cli.window,
-            cli.morse_window,
-            cli.debug_morse,
-        )?;
-
-        // Pass audio output to source for streaming
-        if let Some(audio) = audio_output {
-            source.set_audio_output(audio);
+    if !cli.vor_freq.is_empty() {
+        let config = ReceiverConfig {
+            format: iq_format,
+            window_seconds: cli.window,
+            morse_window_seconds: cli.morse_window,
+            debug_morse: cli.debug_morse,
+            ..ReceiverConfig::new(input_str.to_string(), sample_rate, center_freq)
+        };
+        let mut source = MultiVorSource::open(&config)?;
+        for &vor_freq in &cli.vor_freq {
+            source.add_vor(vor_freq, dumps.clone())?;
         }
-
-        for result in source {
+        if let Some(audio) = audio_output {
+            source.set_audio_output(audio, cli.audio.flatten());
+        }
+        for result in source.by_ref() {
             println!("{}", serde_json::to_string(&result?)?);
+        }
+        for file in source.finish()? {
+            eprintln!("Wrote {}", file.display());
         }
     } else {
         // ILS Localizer I/Q mode
@@ -247,18 +294,23 @@ fn resolve_iq_settings(cli: &Cli) -> Result<(u32, f64, IqFormat), Box<dyn std::e
         .unwrap_or(1_800_000);
     // Guard the existing fixed filter passbands instead of letting malformed
     // metadata trigger a cutoff assertion deep inside the DSP.
-    if cli.vor_freq.is_some() && rate < 48_000 {
+    if !cli.vor_freq.is_empty() && rate < 48_000 {
         return Err("I/Q sample rate must be at least 48k for the navigation passbands".into());
     }
-    let nav = cli
-        .vor_freq
-        .or(cli.ils_freq)
-        .ok_or("Select a VOR or ILS frequency")?;
+    let navs: Vec<f64> = cli.vor_freq.iter().copied().chain(cli.ils_freq).collect();
+    if navs.is_empty() {
+        return Err("Select a VOR or ILS frequency".into());
+    }
+    // Live, no centre given: between the VORs, clear of an RTL-SDR's DC spike.
+    let planned = || {
+        let hz: Vec<f64> = navs.iter().map(|f| f * 1e6).collect();
+        plan_center(&hz, rate, input.starts_with("rtlsdr://")).map(|c| c / 1e6)
+    };
     let center = cli.center_freq
         .or_else(|| live.then(|| infer_uri_f64_param(&input, &["freq", "frequency"])).flatten())
         .or_else(|| header.map(|h| h.center_freq_hz as f64 / 1e6))
         .or_else(|| meta.and_then(|m| m.center_freq_hz).map(|hz| hz as f64 / 1e6))
-        .or_else(|| live.then_some(nav))
+        .or_else(|| live.then(planned).flatten())
         .ok_or("Missing RF center: use --center-freq (e.g. 116M) or a recognized recording name/header")?;
     let format = cli
         .format
