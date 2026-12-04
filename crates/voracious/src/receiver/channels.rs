@@ -260,8 +260,7 @@ impl VorChannels {
                     &channel.options,
                     start_unix,
                     channel.frequency_hz.round() as u32,
-                    self.sample_rate,
-                    audio_rate,
+                    channel.demodulator.channel_rate(),
                 )?);
             }
             if let Some(dumps) = channel.dumps.as_mut() {

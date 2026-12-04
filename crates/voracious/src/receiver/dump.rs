@@ -38,20 +38,7 @@ impl DumpOptions {
     }
 }
 
-/// The lowest rate kept for a channel's I/Q: voracious' VOR passbands need
-/// 48 kS/s.
-pub const MIN_IQ_RATE: u32 = 48_000;
-
-/// The largest decimation factor dividing `sample_rate` that keeps at least
-/// [`MIN_IQ_RATE`]: an integer output rate, as file names need (1.8 MS/s →
-/// 36, 50 kS/s; 2.4 MS/s → 50, 48 kS/s; 2.048 MS/s → 40, 51.2 kS/s).
-pub fn iq_decimation(sample_rate: u32) -> u32 {
-    let most = (sample_rate / MIN_IQ_RATE).max(1);
-    (1..=most)
-        .rev()
-        .find(|&d| sample_rate.is_multiple_of(d))
-        .unwrap_or(1)
-}
+pub use crate::decoders::channel_decimation as iq_decimation;
 
 fn stamp(unix: f64) -> (String, String) {
     let time = chrono::DateTime::from_timestamp(unix.floor() as i64, 0).unwrap_or_default();
@@ -79,12 +66,9 @@ pub fn jsonl_path(directory: &Path, start_unix: f64, frequency_hz: u32) -> PathB
     directory.join(format!("vor_{date}_{time}_{frequency_hz}.jsonl"))
 }
 
-/// The channel's baseband, decimated, as complex float.
+/// The channel's baseband, at the channel's rate, as complex float.
 pub struct IqDump {
     writer: BufWriter<File>,
-    factor: usize,
-    /// Samples to skip before the next one kept, across chunks.
-    skip: usize,
     pub path: PathBuf,
 }
 
@@ -93,29 +77,22 @@ impl IqDump {
         directory: &Path,
         start_unix: f64,
         frequency_hz: u32,
-        sample_rate: u32,
+        channel_rate: u32,
     ) -> io::Result<Self> {
-        let factor = iq_decimation(sample_rate);
-        let path = iq_path(directory, start_unix, frequency_hz, sample_rate / factor);
+        let path = iq_path(directory, start_unix, frequency_hz, channel_rate);
         Ok(Self {
             writer: BufWriter::with_capacity(1 << 20, File::create(&path)?),
-            factor: factor as usize,
-            skip: 0,
             path,
         })
     }
 
-    /// `baseband`: lowpass filtered at ±20 kHz, so keeping one sample in
-    /// `factor` (≥ 48 kS/s) does not alias.
+    /// `baseband`: the demodulator's, already filtered and decimated.
     pub fn write(&mut self, baseband: &[Complex<f32>]) -> io::Result<()> {
-        let mut bytes = Vec::with_capacity(baseband.len() / self.factor * 8 + 8);
-        let mut k = self.skip;
-        while k < baseband.len() {
-            bytes.extend_from_slice(&baseband[k].re.to_le_bytes());
-            bytes.extend_from_slice(&baseband[k].im.to_le_bytes());
-            k += self.factor;
+        let mut bytes = Vec::with_capacity(baseband.len() * 8);
+        for x in baseband {
+            bytes.extend_from_slice(&x.re.to_le_bytes());
+            bytes.extend_from_slice(&x.im.to_le_bytes());
         }
-        self.skip = k - baseband.len();
         self.writer.write_all(&bytes)
     }
 
@@ -204,9 +181,9 @@ impl Dumps {
         options: &DumpOptions,
         start_unix: f64,
         frequency_hz: u32,
-        sample_rate: u32,
-        audio_rate: f64,
+        channel_rate: u32,
     ) -> io::Result<Self> {
+        let audio_rate = channel_rate as f64;
         if options.is_empty() {
             return Ok(Self::default());
         }
@@ -215,7 +192,7 @@ impl Dumps {
         Ok(Self {
             iq: options
                 .iq
-                .then(|| IqDump::create(dir, start_unix, frequency_hz, sample_rate))
+                .then(|| IqDump::create(dir, start_unix, frequency_hz, channel_rate))
                 .transpose()?,
             wav: options
                 .wav
@@ -273,7 +250,7 @@ mod tests {
         ] {
             assert_eq!(iq_decimation(rate), factor, "{rate}");
             assert!(rate.is_multiple_of(factor));
-            assert!(rate / factor >= MIN_IQ_RATE);
+            assert!(rate / factor >= 48_000);
         }
     }
 

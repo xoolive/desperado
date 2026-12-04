@@ -79,7 +79,7 @@ voracious rtlsdr:// -v 115.1M -v 115.3M --jsonl kept --wav kept --iq kept
 |------|---------------|------|
 | `--jsonl DIR` | `vor_<date>_<time>_<freq>.jsonl`: the radials, flushed line by line | ~100 kB/h |
 | `--wav DIR` | `gqrx_<date>_<time>_<freq>.wav`: the AM audio, 32-bit float, ~48 kHz | ~700 MB/h |
-| `--iq DIR` | `gqrx_<date>_<time>_<freq>_<rate>_fc.raw`: the I/Q around the VOR (±20 kHz), decimated to ≥ 48 kS/s by an integer factor | ~1.4 GB/h |
+| `--iq DIR` | `gqrx_<date>_<time>_<freq>_<rate>_fc.raw`: the I/Q around the VOR (channel filter at 22 kHz), at the channel rate (≥ 48 kS/s, the I/Q rate over an integer factor) | ~1.4 GB/h |
 
 Times are UTC, of the first sample kept. Both the WAV and the I/Q read back
 with `-v` and give the radials they were recorded with (same timestamps;
