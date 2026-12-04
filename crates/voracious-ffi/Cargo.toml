@@ -1,0 +1,30 @@
+[package]
+name = "voracious-ffi"
+description = "Swift (UniFFI) bindings for voracious: VOR reception controlled while running"
+publish = false
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+# An application links it through its own static library, with its other
+# bindings (one Rust runtime): see the readme.
+crate-type = ["lib", "staticlib"]
+name = "voracious_ffi"
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bindgen.rs"
+required-features = ["bindgen"]
+
+[features]
+bindgen = ["uniffi/cli"]
+
+[dependencies]
+voracious = { path = "../voracious" }
+desperado = { version = "0.5.2", path = "../desperado", features = ["rtlsdr", "airspy"] }
+serde_json = "1.0"
+thiserror = "2.0"
+uniffi = "0.33"
