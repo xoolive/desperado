@@ -165,6 +165,9 @@ pub trait ReceiverListener: Send + Sync {
     fn on_files(&self, paths: Vec<String>);
     /// Something failed; the receiver goes on when it can.
     fn on_error(&self, message: String);
+    /// A line of the captured band's spectrum (while asked for): power in
+    /// dB from centre − rate/2 to centre + rate/2.
+    fn on_spectrum(&self, center_mhz: f64, sample_rate: u32, power_db: Vec<f32>);
     /// The source ended or the receiver was stopped. Nothing follows.
     fn on_stopped(&self);
 }
@@ -240,6 +243,9 @@ impl Receiver {
                     .collect(),
             ),
             ReceiverEvent::Error(message) => listener.on_error(message),
+            ReceiverEvent::Spectrum(line) => {
+                listener.on_spectrum(line.center_mhz, line.sample_rate, line.power_db)
+            }
             ReceiverEvent::Stopped => listener.on_stopped(),
         })
         .map_err(|e| VoraciousError::Source(e.to_string()))?;
@@ -270,6 +276,16 @@ impl Receiver {
     /// Devices only: reopened at this rate (about a second without samples).
     pub fn set_sample_rate(&self, sample_rate: u32) -> Result<(), VoraciousError> {
         self.with(|r| r.set_sample_rate(sample_rate))
+    }
+
+    /// The captured band's spectrum through `on_spectrum`: `size` points,
+    /// `lines_per_second` (for a waterfall shown); `stop_spectrum` when hidden.
+    pub fn start_spectrum(&self, size: u32, lines_per_second: f64) -> Result<(), VoraciousError> {
+        self.with(|r| r.set_spectrum(Some((size as usize, lines_per_second))))
+    }
+
+    pub fn stop_spectrum(&self) -> Result<(), VoraciousError> {
+        self.with(|r| r.set_spectrum(None))
     }
 
     /// Stops and waits for the thread: files completed, `on_stopped` called.
@@ -590,4 +606,14 @@ impl AudioPlayback {
             let _ = worker.join();
         }
     }
+}
+
+/// The RTL-SDR's tuner gains (R820T/R828D), dB, lowest first: the values
+/// a manual gain can take.
+#[uniffi::export]
+pub fn rtlsdr_gains() -> Vec<f64> {
+    rs_rtl::GAIN_VALUES
+        .iter()
+        .map(|&g| g as f64 / 10.0)
+        .collect()
 }

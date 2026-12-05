@@ -30,6 +30,7 @@ use futures::StreamExt;
 use num_complex::Complex;
 
 pub use channels::{CHANNEL_HALF_WIDTH, DC_CLEARANCE, VorChannels, covers, plan_center};
+pub use desperado::dsp::spectrum::{SpectrumLine, SpectrumTap};
 pub use dump::DumpOptions;
 pub use survey::{FoundVor, find_vors, vor_channels};
 
@@ -266,11 +267,15 @@ pub enum ReceiverEvent {
     Files(Vec<PathBuf>),
     /// Something failed; the receiver goes on when it can.
     Error(String),
+    /// A line of the captured band's spectrum, while asked for.
+    Spectrum(SpectrumLine),
     /// The source ended (end of a recording, device lost) or was stopped.
     Stopped,
 }
 
 enum Command {
+    /// FFT size and lines per second; None stops the spectrum.
+    Spectrum(Option<(usize, f64)>),
     AddVor(f64, DumpOptions, Sender<Result<(), String>>),
     RemoveVor(f64, Sender<Result<(), String>>),
     Gain(Gain, Sender<Result<(), String>>),
@@ -360,6 +365,14 @@ impl VorReceiver {
         self.ask(|r| Command::SampleRate(sample_rate, r))
     }
 
+    /// The captured band's spectrum as `ReceiverEvent::Spectrum` lines:
+    /// `size` points, `lines_per_second`; None stops it.
+    pub fn set_spectrum(&self, settings: Option<(usize, f64)>) -> Result<(), String> {
+        self.commands
+            .send(Command::Spectrum(settings))
+            .map_err(|_| "the receiver has stopped".to_string())
+    }
+
     /// Stops and waits for the thread (files completed).
     pub fn stop(mut self) {
         self.shutdown();
@@ -395,6 +408,7 @@ struct Worker {
     gain: Option<Gain>,
     /// Recordings read at their pace: when the first sample was read.
     paced_from: Option<(Instant, f64)>,
+    spectrum: Option<SpectrumTap>,
 }
 
 impl Worker {
@@ -418,6 +432,7 @@ impl Worker {
             clock,
             gain: None,
             paced_from: None,
+            spectrum: None,
         })
     }
 
@@ -495,6 +510,11 @@ impl Worker {
                     std::thread::sleep(wait);
                 }
             }
+            if let Some(tap) = self.spectrum.as_mut()
+                && let Some(line) = tap.feed(&samples, rate, self.channels.center_mhz())
+            {
+                on_event(ReceiverEvent::Spectrum(line));
+            }
             match self.channels.process(&samples, start, end) {
                 Ok(radials) => radials
                     .into_iter()
@@ -553,6 +573,9 @@ impl Worker {
             Command::SampleRate(rate, reply) => {
                 let result = self.reopen(rate, on_event);
                 let _ = reply.send(result);
+            }
+            Command::Spectrum(settings) => {
+                self.spectrum = settings.map(|(size, lines)| SpectrumTap::new(size, lines));
             }
             Command::Stop => {}
         }

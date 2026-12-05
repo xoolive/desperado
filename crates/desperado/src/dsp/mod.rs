@@ -140,3 +140,6 @@ pub trait DspBlock {
     /// A vector of processed complex samples
     fn process(&mut self, data: &[Complex<f32>]) -> Vec<Complex<f32>>;
 }
+
+#[cfg(feature = "spectrum")]
+pub mod spectrum;
