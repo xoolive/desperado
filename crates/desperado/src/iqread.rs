@@ -97,7 +97,28 @@ impl<R: Read> IqRead<R> {
     }
 }
 
+impl<R: Read> IqRead<R> {
+    /// Skips `samples` forward, reading and dropping them.
+    pub fn skip(&mut self, samples: u64) -> error::Result<()> {
+        let bytes = samples * self.config.iq_format.bytes_per_sample() as u64;
+        std::io::copy(&mut (&mut self.reader).take(bytes), &mut std::io::sink())?;
+        self.ended = false;
+        self.pending_truncation = None;
+        Ok(())
+    }
+}
+
 impl IqRead<std::io::BufReader<std::fs::File>> {
+    /// Jumps to a sample.
+    pub fn seek(&mut self, sample: u64) -> error::Result<()> {
+        use std::io::Seek;
+        let bytes = sample * self.config.iq_format.bytes_per_sample() as u64;
+        self.reader.seek(std::io::SeekFrom::Start(bytes))?;
+        self.ended = false;
+        self.pending_truncation = None;
+        Ok(())
+    }
+
     pub fn from_file<P: AsRef<Path>>(
         path: P,
         center_freq: u32,
@@ -334,7 +355,7 @@ impl<R: AsyncBufRead + Unpin + Send + 'static> Stream for IqAsyncRead<R> {
 }
 
 impl IqFormat {
-    fn bytes_per_sample(self) -> usize {
+    pub fn bytes_per_sample(self) -> usize {
         match self {
             IqFormat::Cu8 | IqFormat::Cs8 => 2,
             IqFormat::Cs16 => 4,

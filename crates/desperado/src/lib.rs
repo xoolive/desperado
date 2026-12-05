@@ -1013,6 +1013,25 @@ impl IqSource {
         }
     }
 
+    /// Recordings: jumps to a sample. Compressed files cannot jump (false):
+    /// [`IqSource::skip_samples`] forward, or reopen.
+    pub fn seek(&mut self, sample: u64) -> error::Result<bool> {
+        match self {
+            IqSource::IqFile(source) => source.seek(sample).map(|_| true),
+            IqSource::WavIqFile(source) => source.seek(sample).map(|_| true),
+            _ => Ok(false),
+        }
+    }
+
+    /// Recordings: skips samples forward (false for other sources).
+    pub fn skip_samples(&mut self, samples: u64) -> error::Result<bool> {
+        match self {
+            IqSource::IqFile(source) => source.skip(samples).map(|_| true),
+            IqSource::IqZstdFile(source) => source.skip(samples).map(|_| true),
+            _ => Ok(false),
+        }
+    }
+
     /// Open a stereo signed-PCM16 WAV-IQ capture.
     ///
     /// The WAV header supplies the sample rate. The left channel is I and the
