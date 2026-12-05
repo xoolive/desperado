@@ -8,6 +8,8 @@
 //! (station, gain, tuning, sample rate); everything comes back through a
 //! [`SessionListener`] the application implements.
 
+mod dab_scan;
+mod scan;
 mod session;
 
 pub use session::RadioSession;
@@ -275,6 +277,50 @@ pub struct DabSlide {
     pub name: Option<String>,
 }
 
+/// The FM band to scan, which depends on the country.
+#[derive(Debug, Clone, Copy, uniffi::Record)]
+pub struct FmScanBand {
+    pub low_hz: f64,
+    pub high_hz: f64,
+    /// The channel grid: 100 kHz, 200 kHz in the Americas.
+    pub step_hz: f64,
+}
+
+/// The FM band of a country (ISO 3166 code): 76–95 MHz in Japan,
+/// 87.9–107.9 MHz by 200 kHz in the Americas, 87.5–108 MHz elsewhere.
+#[uniffi::export]
+pub fn fm_band_for_region(region: String) -> FmScanBand {
+    let band = fmradio::FmBand::for_region(&region);
+    FmScanBand {
+        low_hz: band.low_hz,
+        high_hz: band.high_hz,
+        step_hz: band.step_hz,
+    }
+}
+
+/// A station a scan found.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ScanStation {
+    pub frequency_hz: f64,
+    /// Over the noise floor, dB.
+    pub snr_db: f32,
+    /// RDS, when heard during the scan.
+    pub name: Option<String>,
+    pub pi: Option<u16>,
+    pub program_type: Option<String>,
+}
+
+/// An ensemble a DAB scan found.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct ScanEnsemble {
+    /// The Band III channel: "11C".
+    pub channel: String,
+    pub frequency_hz: f64,
+    pub id: Option<u16>,
+    pub label: Option<String>,
+    pub services: Vec<DabService>,
+}
+
 /// What a running session reports, from its thread.
 #[uniffi::export(with_foreign)]
 pub trait SessionListener: Send + Sync {
@@ -300,6 +346,15 @@ pub trait SessionListener: Send + Sync {
     /// The device's sample rates (Hz), when it lists them (Airspy), on
     /// opening it.
     fn on_sample_rates(&self, sample_rates: Vec<u32>);
+    /// FM scan: the share of the band done, 0–1.
+    fn on_scan_progress(&self, fraction: f32);
+    /// FM scan: a station found (and listened to).
+    fn on_scan_station(&self, station: ScanStation);
+    /// FM scan: ended (or cancelled), every station found, by frequency.
+    fn on_scan_done(&self, stations: Vec<ScanStation>);
+    /// A DAB scan: an ensemble found, then all of them.
+    fn on_scan_ensemble(&self, ensemble: ScanEnsemble);
+    fn on_scan_dab_done(&self, ensembles: Vec<ScanEnsemble>);
     /// An I/Q recording completed.
     fn on_recorded(&self, path: String);
     fn on_error(&self, message: String);

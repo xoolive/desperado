@@ -28,6 +28,8 @@ enum Command {
     DabService(Option<u32>),
     Stereo(bool),
     Pause(bool),
+    Scan(Option<crate::FmScanBand>),
+    ScanDab,
     Seek(f64),
     AudioFill(f64),
     Spectrum(Option<(usize, f64)>),
@@ -141,6 +143,19 @@ impl RadioSession {
     /// Ends the I/Q recording (`on_recorded` follows).
     pub fn stop_iq_recording(&self) -> Result<(), RadioError> {
         self.ask(|r| Command::RecordIq(None, r)).map(|_| ())
+    }
+
+    /// FM: looks for the band's stations (a device across the band, a
+    /// recording within its own), reporting them as found; the station
+    /// received before comes back after. None cancels.
+    pub fn scan_fm(&self, band: Option<crate::FmScanBand>) -> Result<(), RadioError> {
+        self.send(Command::Scan(band))
+    }
+
+    /// Looks for the DAB ensembles (devices), channel after channel; then
+    /// back to the channel played. `scan_fm(None)` stops it as well.
+    pub fn scan_dab(&self) -> Result<(), RadioError> {
+        self.send(Command::ScanDab)
     }
 
     /// Recordings: pauses or resumes the reading.
@@ -278,6 +293,8 @@ struct Worker {
     recorder: Option<IqRecorder>,
     last_status: Instant,
     paused: bool,
+    scan: Option<crate::scan::Scan>,
+    dab_scan: Option<crate::dab_scan::DabScan>,
     last_rds: Option<fmradio::RdsInfo>,
 }
 
@@ -297,6 +314,8 @@ impl Worker {
             recorder: None,
             last_status: Instant::now(),
             paused: false,
+            scan: None,
+            dab_scan: None,
             last_rds: None,
         })
     }
@@ -347,6 +366,8 @@ impl Worker {
     /// The next chunk, a recording's at its capture pace; and its time.
     fn next_chunk(&mut self) -> Option<Result<Chunk, String>> {
         let rate = self.sample_rate as f64;
+        // A scan reads a recording as fast as it can.
+        let paced = self.scan.is_none() && self.dab_scan.is_none();
         match &mut self.feed {
             Feed::Recording {
                 source,
@@ -361,7 +382,7 @@ impl Worker {
                 let (t0, base) = *paced_from.get_or_insert_with(|| (Instant::now(), *samples));
                 *samples += chunk.len() as u64;
                 let due = t0 + Duration::from_secs_f64((*samples - base) as f64 / rate);
-                if let Some(wait) = due.checked_duration_since(Instant::now()) {
+                if paced && let Some(wait) = due.checked_duration_since(Instant::now()) {
                     std::thread::sleep(wait);
                 }
                 let elapsed = *samples as f64 / rate;
@@ -410,6 +431,14 @@ impl Worker {
                 && let Some(line) = tap.feed(&chunk, self.sample_rate, self.center_hz / 1e6)
             {
                 listener.on_spectrum(self.center_hz, line.sample_rate, line.power_db);
+            }
+            if self.scan.is_some() {
+                self.scan_step(&chunk, listener);
+                continue;
+            }
+            if self.dab_scan.is_some() {
+                self.dab_scan_step(&chunk, listener);
+                continue;
             }
             let mut level = None;
             if let Some(fm) = self.fm.as_mut() {
@@ -485,6 +514,18 @@ impl Worker {
             Command::DabService(sid) => {
                 if let Some(dab) = self.dab.as_mut() {
                     dab.select_service(sid);
+                }
+            }
+            Command::Scan(band) => match band {
+                Some(band) => self.start_scan(band.into(), listener),
+                None => {
+                    self.finish_scan(listener);
+                    self.finish_dab_scan(listener);
+                }
+            },
+            Command::ScanDab => {
+                if live {
+                    self.start_dab_scan(listener);
                 }
             }
             Command::Pause(paused) => {
@@ -601,6 +642,108 @@ impl Worker {
             rates.sort_unstable();
             listener.on_sample_rates(rates);
         }
+    }
+
+    fn start_scan(&mut self, band: fmradio::FmBand, listener: &dyn SessionListener) {
+        self.finish_scan(listener);
+        let live = matches!(self.feed, Feed::Live { .. });
+        let scan = crate::scan::Scan::new(
+            band,
+            self.center_hz,
+            self.sample_rate,
+            live,
+            self.position(),
+        );
+        if let Some(center) = scan.first_center() {
+            self.retune_for_scan(center, listener);
+        }
+        listener.on_scan_progress(0.0);
+        self.scan = Some(scan);
+    }
+
+    fn retune_for_scan(&mut self, center_hz: f64, listener: &dyn SessionListener) {
+        if let Feed::Live { source, .. } = &self.feed {
+            match source.tune(center_hz.round() as u32) {
+                Ok(()) => self.center_hz = center_hz,
+                Err(e) => listener.on_error(format!("scan: {e}")),
+            }
+        }
+    }
+
+    fn scan_step(&mut self, chunk: &[Complex<f32>], listener: &dyn SessionListener) {
+        let (rate, center) = (self.sample_rate, self.center_hz);
+        let Some(scan) = self.scan.as_mut() else {
+            return;
+        };
+        let step = scan.feed(chunk, rate, center, &mut |station| {
+            listener.on_scan_station(station.clone())
+        });
+        match step {
+            crate::scan::Step::Continue => {}
+            crate::scan::Step::Tune(next) => {
+                listener.on_scan_progress(scan.progress());
+                self.retune_for_scan(next, listener);
+            }
+            crate::scan::Step::Done => self.finish_scan(listener),
+        }
+    }
+
+    /// Back to where the session was: the device's centre, the recording's
+    /// position, the station's decoder.
+    fn finish_scan(&mut self, listener: &dyn SessionListener) {
+        let Some(scan) = self.scan.take() else {
+            return;
+        };
+        match scan.restore_position {
+            Some(position) => {
+                if let Err(e) = self.seek(position) {
+                    listener.on_error(format!("scan: {e}"));
+                }
+            }
+            None => {
+                self.retune_for_scan(scan.restore_center, listener);
+                self.restart_fm();
+            }
+        }
+        listener.on_scan_progress(1.0);
+        listener.on_scan_done(scan.found);
+    }
+
+    fn start_dab_scan(&mut self, listener: &dyn SessionListener) {
+        self.finish_scan(listener);
+        self.finish_dab_scan(listener);
+        let scan = crate::dab_scan::DabScan::new(self.center_hz, self.sample_rate);
+        self.retune_for_scan(scan.first_center(), listener);
+        listener.on_scan_progress(0.0);
+        self.dab_scan = Some(scan);
+    }
+
+    fn dab_scan_step(&mut self, chunk: &[Complex<f32>], listener: &dyn SessionListener) {
+        let (rate, center) = (self.sample_rate, self.center_hz);
+        let Some(scan) = self.dab_scan.as_mut() else {
+            return;
+        };
+        let step = scan.feed(chunk, rate, center, &mut |ensemble| {
+            listener.on_scan_ensemble(ensemble.clone())
+        });
+        match step {
+            crate::dab_scan::Step::Continue => {}
+            crate::dab_scan::Step::Tune(next) => {
+                listener.on_scan_progress(scan.progress());
+                self.retune_for_scan(next, listener);
+            }
+            crate::dab_scan::Step::Done => self.finish_dab_scan(listener),
+        }
+    }
+
+    fn finish_dab_scan(&mut self, listener: &dyn SessionListener) {
+        let Some(scan) = self.dab_scan.take() else {
+            return;
+        };
+        self.retune_for_scan(scan.restore_center, listener);
+        self.restart_fm();
+        listener.on_scan_progress(1.0);
+        listener.on_scan_dab_done(scan.found);
     }
 
     /// A recording's position (seconds from its start).
