@@ -88,6 +88,37 @@ pub fn rtlsdr_gains() -> Vec<f64> {
         .collect()
 }
 
+/// An Airspy plugged in.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct AirspyInfo {
+    /// Its index in `airspy://<index>`.
+    pub index: u32,
+    pub serial: u64,
+    /// "AIRSPY", "AIRSPY MINI"…
+    pub board: String,
+    /// The I/Q sample rates it supports (Hz), highest first.
+    pub sample_rates: Vec<u32>,
+}
+
+/// The Airspys plugged in and not in use (each is opened to ask).
+#[uniffi::export]
+pub fn airspy_devices() -> Vec<AirspyInfo> {
+    desperado::airspy::list_devices()
+        .unwrap_or_default()
+        .into_iter()
+        .map(|d| {
+            let mut sample_rates = d.supported_sample_rates.clone();
+            sample_rates.sort_unstable_by(|a, b| b.cmp(a));
+            AirspyInfo {
+                index: d.index as u32,
+                serial: d.serial_number,
+                board: d.board_name().to_string(),
+                sample_rates,
+            }
+        })
+        .collect()
+}
+
 /// Where the samples come from.
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct SourceSettings {
@@ -266,6 +297,9 @@ pub trait SessionListener: Send + Sync {
     /// A line of the band's spectrum (while asked for), dB, from the
     /// lowest frequency (centre − rate/2) to the highest.
     fn on_spectrum(&self, center_hz: f64, sample_rate: u32, power_db: Vec<f32>);
+    /// The device's sample rates (Hz), when it lists them (Airspy), on
+    /// opening it.
+    fn on_sample_rates(&self, sample_rates: Vec<u32>);
     /// An I/Q recording completed.
     fn on_recorded(&self, path: String);
     fn on_error(&self, message: String);

@@ -693,6 +693,7 @@ pub struct AsyncAirspySdrReader {
     gain_mode: AirspyGainMode,
     cancelled: Arc<AtomicBool>,
     bridge: Option<std::thread::JoinHandle<()>>,
+    supported_sample_rates: Vec<u32>,
 }
 
 impl AsyncAirspySdrReader {
@@ -708,10 +709,8 @@ impl AsyncAirspySdrReader {
 
         let device = open_device_with_selector(&cfg.device)?;
 
-        // Debug: print device info
-        if let Ok(rates) = device.supported_sample_rates() {
-            info!(rates = ?rates, "Airspy supported sample rates");
-        }
+        let supported_sample_rates = device.supported_sample_rates().unwrap_or_default();
+        info!(rates = ?supported_sample_rates, "Airspy supported sample rates");
         if let Ok((_, _, sn)) = device.board_partid_serialno() {
             info!(serial = format!("0x{:016X}", sn), "Airspy serial number");
         }
@@ -828,7 +827,13 @@ impl AsyncAirspySdrReader {
             gain_mode: cfg.gain_mode,
             cancelled,
             bridge: Some(handle),
+            supported_sample_rates,
         })
+    }
+
+    /// The I/Q sample rates the device supports (Hz), as its firmware lists them.
+    pub fn supported_sample_rates(&self) -> &[u32] {
+        &self.supported_sample_rates
     }
 
     pub fn tune(&self, center_freq: u32) -> error::Result<()> {

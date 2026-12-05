@@ -1232,6 +1232,16 @@ pub enum IqAsyncSource {
 }
 
 impl IqAsyncSource {
+    /// The sample rates the device supports, when it says (Airspy).
+    pub fn supported_sample_rates(&self) -> Option<Vec<u32>> {
+        match self {
+            #[cfg(feature = "airspy")]
+            IqAsyncSource::Airspy(source) => Some(source.supported_sample_rates().to_vec())
+                .filter(|rates| !rates.is_empty()),
+            _ => None,
+        }
+    }
+
     /// Retune center frequency on supported live SDR sources.
     pub fn tune(&self, _center_freq: u32) -> error::Result<()> {
         match self {

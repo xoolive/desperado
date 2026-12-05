@@ -375,6 +375,7 @@ impl Worker {
     }
 
     fn run(&mut self, inbox: Receiver<Command>, listener: &dyn SessionListener) {
+        self.report_sample_rates(listener);
         loop {
             loop {
                 // Paused: nothing read until a command comes.
@@ -590,6 +591,15 @@ impl Worker {
                 let _ = reply.send(result);
             }
             Command::Stop => {}
+        }
+    }
+
+    fn report_sample_rates(&self, listener: &dyn SessionListener) {
+        if let Feed::Live { source, .. } = &self.feed
+            && let Some(mut rates) = source.supported_sample_rates()
+        {
+            rates.sort_unstable();
+            listener.on_sample_rates(rates);
         }
     }
 
