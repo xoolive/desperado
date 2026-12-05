@@ -43,3 +43,6 @@ crossterm = "0.29"
 [features]
 soapy = ["desperado/soapy"]
 test-fixtures = []
+
+[dev-dependencies]
+hound = "3.5"
