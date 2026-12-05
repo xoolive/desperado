@@ -196,3 +196,16 @@ fn a_running_receiver_reports_radials_and_refuses_live_controls_on_a_recording()
     assert!(matches!(events.last(), Some(ReceiverEvent::Stopped)));
     let _ = std::fs::remove_dir_all(dir);
 }
+
+#[test]
+fn the_vors_of_a_capture_are_found() {
+    let dir = scratch("survey");
+    let input = capture(&dir);
+    let found =
+        voracious::receiver::find_vors(&input, RATE, CENTER / 1e6, voracious::IqFormat::Cf32)
+            .unwrap();
+    let mut frequencies: Vec<f64> = found.iter().map(|f| f.frequency_mhz).collect();
+    frequencies.sort_by(f64::total_cmp);
+    assert_eq!(frequencies, vec![115.1, 115.3]);
+    let _ = std::fs::remove_dir_all(dir);
+}

@@ -111,41 +111,69 @@ impl WavVorSource {
     }
 }
 
-impl Iterator for WavVorSource {
-    type Item = Result<VorRadial, io::Error>;
+impl WavVorSource {
+    /// One chunk (0.1 s) decoded: the radial it completed, if any; None at
+    /// the end.
+    pub fn step(&mut self) -> Option<Result<Option<VorRadial>, io::Error>> {
+        if self.pos >= self.samples.len() {
+            return None;
+        }
+        let end = (self.pos + self.chunk_samples).min(self.samples.len());
+        let chunk = &self.samples[self.pos..end];
+        self.pos = end;
 
-    fn next(&mut self) -> Option<Self::Item> {
-        while self.pos < self.samples.len() {
-            let end = (self.pos + self.chunk_samples).min(self.samples.len());
-            let chunk = &self.samples[self.pos..end];
-            self.pos = end;
+        if let Some(ref mut audio_out) = self.audio_output
+            && let Err(e) = audio_out.write_morse(chunk, self.sample_rate)
+        {
+            return Some(Err(e));
+        }
 
-            if let Some(ref mut audio_out) = self.audio_output
-                && let Err(e) = audio_out.write_morse(chunk, self.sample_rate)
-            {
-                return Some(Err(e));
-            }
-
-            let (var_30, ref_30, audio) = self.demodulator.demodulate_audio(chunk);
-            if !self.processor.accumulate(&audio, &var_30, &ref_30) {
-                continue;
-            }
-            let timestamp = self.timestamp_base + self.pos as f64 / self.sample_rate;
-            if let Some(output) =
-                self.processor
-                    .emit(timestamp, None, self.pos, self.demodulator.audio_rate())
-            {
-                return Some(Ok(VorRadial::new(
+        let (var_30, ref_30, audio) = self.demodulator.demodulate_audio(chunk);
+        if !self.processor.accumulate(&audio, &var_30, &ref_30) {
+            return Some(Ok(None));
+        }
+        let timestamp = self.timestamp_base + self.pos as f64 / self.sample_rate;
+        let radial = self
+            .processor
+            .emit(timestamp, None, self.pos, self.demodulator.audio_rate())
+            .map(|output| {
+                VorRadial::new(
                     metrics::round_decimals(timestamp, 5),
                     metrics::round_decimals(output.radial, 2),
                     self.vor_frequency,
                 )
                 .with_quality(output.signal_quality)
                 .with_ident(output.ident)
-                .with_morse_debug(output.morse_debug)));
+                .with_morse_debug(output.morse_debug)
+            });
+        Some(Ok(radial))
+    }
+
+    /// Moves to `unix` (seconds since 1970): what follows starts there.
+    pub fn skip_to(&mut self, unix: f64) {
+        let target = ((unix - self.timestamp_base) * self.sample_rate).max(0.0) as usize;
+        self.pos = self.pos.max(target.min(self.samples.len()));
+    }
+
+    /// Stops the sound now.
+    pub fn stop_audio(&mut self) {
+        if let Some(mut audio) = self.audio_output.take() {
+            audio.discard();
+        }
+    }
+}
+
+impl Iterator for WavVorSource {
+    type Item = Result<VorRadial, io::Error>;
+
+    fn next(&mut self) -> Option<Self::Item> {
+        loop {
+            match self.step()? {
+                Ok(Some(radial)) => return Some(Ok(radial)),
+                Ok(None) => {}
+                Err(e) => return Some(Err(e)),
             }
         }
-        None
     }
 }
 

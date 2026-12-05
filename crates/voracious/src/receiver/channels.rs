@@ -190,6 +190,13 @@ impl VorChannels {
         self.audio = frequency_hz.map(|f| (f, audio));
     }
 
+    /// Stops the sound now, without playing out what is queued.
+    pub fn stop_audio(&mut self) {
+        if let Some((_, mut audio)) = self.audio.take() {
+            audio.discard();
+        }
+    }
+
     /// Follows a retuned source: the channels keep decoding at their
     /// offsets from the new centre. Returns the VORs now outside the band
     /// (still listed, decoding noise until removed or retuned back).

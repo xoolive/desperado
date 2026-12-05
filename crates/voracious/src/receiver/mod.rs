@@ -16,6 +16,7 @@
 
 mod channels;
 pub mod dump;
+mod survey;
 
 use std::io;
 use std::path::{Path, PathBuf};
@@ -30,6 +31,7 @@ use num_complex::Complex;
 
 pub use channels::{CHANNEL_HALF_WIDTH, DC_CLEARANCE, VorChannels, covers, plan_center};
 pub use dump::DumpOptions;
+pub use survey::{FoundVor, find_vors, vor_channels};
 
 use crate::audio::AudioOutput;
 use crate::decoders::VorRadial;
@@ -121,6 +123,17 @@ impl Clock {
         }
     }
 
+    /// The time reached: the end of the last chunk (recordings only).
+    fn position(&self, sample_rate: u32) -> Option<f64> {
+        match self {
+            Self::Recording {
+                start_unix,
+                samples,
+            } => Some(*start_unix + *samples as f64 / sample_rate as f64),
+            Self::Live => None,
+        }
+    }
+
     /// A reopened source at another rate: keep counting time, not samples.
     fn rebase(&mut self, old_rate: u32) {
         if let Self::Recording {
@@ -178,6 +191,42 @@ impl MultiVorSource {
         self.channels.set_audio(audio, frequency_mhz);
     }
 
+    /// Stops the sound now.
+    pub fn stop_audio(&mut self) {
+        self.channels.stop_audio();
+    }
+
+    /// One chunk decoded: the radials it completed; None at the end.
+    pub fn step(&mut self) -> Option<io::Result<Vec<VorRadial>>> {
+        let samples = match self.input.next()? {
+            Ok(s) if s.is_empty() => return None,
+            Ok(s) => s,
+            Err(e) => return Some(Err(e)),
+        };
+        let (start, end) = self
+            .clock
+            .advance(samples.len(), self.channels.sample_rate());
+        Some(self.channels.process(&samples, start, end))
+    }
+
+    /// Recordings: decodes up to `unix` (seconds since 1970) without
+    /// returning radials, so that what follows starts there.
+    pub fn skip_to(&mut self, unix: f64) -> io::Result<()> {
+        while self
+            .clock
+            .position(self.channels.sample_rate())
+            .is_some_and(|t| t < unix)
+        {
+            match self.step() {
+                Some(result) => {
+                    result?;
+                }
+                None => break,
+            }
+        }
+        Ok(())
+    }
+
     /// Closes the files; returns those written.
     pub fn finish(self) -> io::Result<Vec<PathBuf>> {
         self.channels.finish()
@@ -192,15 +241,7 @@ impl Iterator for MultiVorSource {
             if let Some(radial) = self.pending.pop_front() {
                 return Some(Ok(radial));
             }
-            let samples = match self.input.next()? {
-                Ok(s) if s.is_empty() => return None,
-                Ok(s) => s,
-                Err(e) => return Some(Err(e)),
-            };
-            let (start, end) = self
-                .clock
-                .advance(samples.len(), self.channels.sample_rate());
-            match self.channels.process(&samples, start, end) {
+            match self.step()? {
                 Ok(radials) => self.pending.extend(radials),
                 Err(e) => return Some(Err(e)),
             }

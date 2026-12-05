@@ -331,3 +331,263 @@ pub fn capture_settings(path: String) -> Option<CaptureSettings> {
             .map(|d| d.as_secs_f64()),
     })
 }
+
+/// A VOR heard in a recording.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct FoundVor {
+    pub frequency_mhz: f64,
+    /// Carrier above the noise floor, dB.
+    pub carrier_db: f64,
+    /// 9960 Hz sidebands above the noise floor, dB.
+    pub subcarrier_db: f64,
+}
+
+/// The VORs heard in a recording's first 30 seconds (a carrier on the VOR
+/// grid with the 9960 Hz subcarrier on both sides), strongest first. Rate,
+/// centre and format come from the recording ([`capture_settings`]).
+#[uniffi::export]
+pub fn find_vors(path: String) -> Result<Vec<FoundVor>, VoraciousError> {
+    let settings = capture_settings(path.clone()).ok_or_else(|| {
+        VoraciousError::Refused(format!("{path}: sample rate and centre unknown"))
+    })?;
+    let format = format(settings.format.as_deref())?;
+    voracious::receiver::find_vors(
+        std::path::Path::new(&path),
+        settings.sample_rate,
+        settings.center_mhz,
+        format,
+    )
+    .map(|found| {
+        found
+            .into_iter()
+            .map(|f| FoundVor {
+                frequency_mhz: f.frequency_mhz,
+                carrier_db: f.carrier_db,
+                subcarrier_db: f.subcarrier_db,
+            })
+            .collect()
+    })
+    .map_err(|e| VoraciousError::Source(e.to_string()))
+}
+
+/// A WAV of one VOR's AM audio (GQRX's, or kept by voracious) decoded on a
+/// thread of its own, as fast as it can be read.
+#[derive(uniffi::Object)]
+pub struct WavDecoding {
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+#[uniffi::export]
+impl WavDecoding {
+    #[uniffi::constructor]
+    pub fn start(
+        path: String,
+        frequency_mhz: f64,
+        listener: Arc<dyn ReceiverListener>,
+    ) -> Result<Arc<Self>, VoraciousError> {
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = cancelled.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+        let worker = std::thread::Builder::new()
+            .name("voracious-wav".into())
+            .spawn(move || {
+                // Opened here: the source holds a sound output, not Send.
+                let source =
+                    match voracious::WavVorSource::new(&path, frequency_mhz, 3.0, 15.0, false) {
+                        Ok(source) => {
+                            let _ = ready_tx.send(Ok(()));
+                            source
+                        }
+                        Err(e) => {
+                            let _ = ready_tx.send(Err(e.to_string()));
+                            return;
+                        }
+                    };
+                for radial in source {
+                    if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        break;
+                    }
+                    match radial {
+                        Ok(radial) => listener.on_radial(VorObservation::from(&radial)),
+                        Err(e) => {
+                            listener.on_error(e.to_string());
+                            break;
+                        }
+                    }
+                }
+                listener.on_stopped();
+            })
+            .map_err(|e| VoraciousError::Source(e.to_string()))?;
+        ready_rx
+            .recv()
+            .map_err(|_| VoraciousError::Source("the WAV thread ended while opening".into()))?
+            .map_err(VoraciousError::Source)?;
+        Ok(Arc::new(Self {
+            cancelled,
+            worker: Mutex::new(Some(worker)),
+        }))
+    }
+
+    /// Stops and waits for the thread (`on_stopped` called).
+    pub fn stop(&self) {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let worker = self.worker.lock().ok().and_then(|mut w| w.take());
+        if let Some(worker) = worker {
+            let _ = worker.join();
+        }
+    }
+}
+
+/// A VOR's Morse ident played on the sound output, as `voracious --audio`
+/// does (1020 Hz band, normalised), from an I/Q recording or a WAV, at the
+/// pace of the sound: from `from_unix` (seconds since 1970) when given.
+#[derive(uniffi::Object)]
+pub struct AudioPlayback {
+    cancelled: Arc<std::sync::atomic::AtomicBool>,
+    worker: Mutex<Option<std::thread::JoinHandle<()>>>,
+}
+
+/// Either source, one chunk at a time.
+enum Playing {
+    Iq(Box<voracious::MultiVorSource>),
+    Wav(Box<voracious::WavVorSource>),
+}
+
+impl Playing {
+    fn open(path: &str, frequency_mhz: f64) -> Result<Self, String> {
+        if path.to_ascii_lowercase().ends_with(".wav") {
+            return voracious::WavVorSource::new(path, frequency_mhz, 3.0, 15.0, false)
+                .map(|s| Self::Wav(Box::new(s)))
+                .map_err(|e| e.to_string());
+        }
+        let settings = capture_settings(path.to_string())
+            .ok_or_else(|| format!("{path}: sample rate and centre unknown"))?;
+        let mut config = ReceiverConfig::new(path, settings.sample_rate, settings.center_mhz);
+        config.format = format(settings.format.as_deref()).map_err(|e| e.to_string())?;
+        let mut source = voracious::MultiVorSource::open(&config).map_err(|e| e.to_string())?;
+        source
+            .add_vor(frequency_mhz, DumpOptions::none())
+            .map_err(|e| e.to_string())?;
+        Ok(Self::Iq(Box::new(source)))
+    }
+
+    fn skip_to(&mut self, unix: f64) -> Result<(), String> {
+        match self {
+            Self::Iq(s) => s.skip_to(unix).map_err(|e| e.to_string()),
+            Self::Wav(s) => {
+                s.skip_to(unix);
+                Ok(())
+            }
+        }
+    }
+
+    fn play(&mut self, audio: voracious::audio::AudioOutput, frequency_mhz: f64) {
+        match self {
+            Self::Iq(s) => s.set_audio_output(audio, Some(frequency_mhz)),
+            Self::Wav(s) => s.set_audio_output(audio),
+        }
+    }
+
+    /// One chunk; false at the end.
+    fn step(&mut self) -> Result<bool, String> {
+        match self {
+            Self::Iq(s) => s
+                .step()
+                .transpose()
+                .map(|r| r.is_some())
+                .map_err(|e| e.to_string()),
+            Self::Wav(s) => s
+                .step()
+                .transpose()
+                .map(|r| r.is_some())
+                .map_err(|e| e.to_string()),
+        }
+    }
+
+    fn silence(&mut self) {
+        match self {
+            Self::Iq(s) => s.stop_audio(),
+            Self::Wav(s) => s.stop_audio(),
+        }
+    }
+}
+
+#[uniffi::export]
+impl AudioPlayback {
+    /// Starts playing; `listener.on_stopped` when the recording ends or the
+    /// playback is stopped, `on_error` before when it fails.
+    #[uniffi::constructor]
+    pub fn start(
+        path: String,
+        frequency_mhz: f64,
+        from_unix: Option<f64>,
+        listener: Arc<dyn ReceiverListener>,
+    ) -> Result<Arc<Self>, VoraciousError> {
+        let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let stop = cancelled.clone();
+        let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
+        let worker = std::thread::Builder::new()
+            .name("voracious-audio".into())
+            .spawn(move || {
+                // Opened here: the sound output is not Send.
+                let opened = Playing::open(&path, frequency_mhz).and_then(|mut playing| {
+                    if let Some(t) = from_unix {
+                        playing.skip_to(t)?;
+                    }
+                    // Half a second queued: paced by the sound, stopped quickly.
+                    let audio =
+                        voracious::audio::AudioOutput::open(voracious::audio::AUDIO_RATE / 2, true)
+                            .map_err(|e| e.to_string())?;
+                    playing.play(audio, frequency_mhz);
+                    Ok(playing)
+                });
+                let mut playing = match opened {
+                    Ok(p) => {
+                        let _ = ready_tx.send(Ok(()));
+                        p
+                    }
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e));
+                        return;
+                    }
+                };
+                loop {
+                    if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                        playing.silence();
+                        break;
+                    }
+                    match playing.step() {
+                        Ok(true) => {}
+                        Ok(false) => break,
+                        Err(e) => {
+                            listener.on_error(e);
+                            break;
+                        }
+                    }
+                }
+                drop(playing);
+                listener.on_stopped();
+            })
+            .map_err(|e| VoraciousError::Source(e.to_string()))?;
+        ready_rx
+            .recv()
+            .map_err(|_| VoraciousError::Source("the playback thread ended while opening".into()))?
+            .map_err(VoraciousError::Source)?;
+        Ok(Arc::new(Self {
+            cancelled,
+            worker: Mutex::new(Some(worker)),
+        }))
+    }
+
+    /// Silence now; waits for the thread (`on_stopped` called).
+    pub fn stop(&self) {
+        self.cancelled
+            .store(true, std::sync::atomic::Ordering::Relaxed);
+        let worker = self.worker.lock().ok().and_then(|mut w| w.take());
+        if let Some(worker) = worker {
+            let _ = worker.join();
+        }
+    }
+}

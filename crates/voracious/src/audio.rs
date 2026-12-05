@@ -180,6 +180,12 @@ impl AudioOutput {
         sent
     }
 
+    /// Silence now: what is queued is not played out on drop (stopping a
+    /// playback, rather than ending a file).
+    pub fn discard(&mut self) {
+        self.failed = true;
+    }
+
     /// Number of queued samples.
     pub fn buffer_fill(&self) -> usize {
         self.tx.len()
