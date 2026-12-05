@@ -60,6 +60,8 @@ pub struct OfdmProcessor {
     buffer: Vec<Complex<f32>>,
     state: SyncState,
     frame_count: usize,
+    /// The fine frequency was estimated since the last (re)acquisition.
+    fine_acquired: bool,
     /// Accumulated fine frequency correction in Hz (fractional carrier).
     fine_freq_hz: f32,
     /// Coarse frequency correction in whole carriers.
@@ -122,6 +124,7 @@ impl OfdmProcessor {
             buffer: Vec::with_capacity(T_F * 2),
             state: SyncState::NeedNullDetect,
             frame_count: 0,
+            fine_acquired: false,
             fine_freq_hz: 0.0,
             coarse_freq_carriers: 0,
             last_prs_snr: 0.0,
@@ -444,6 +447,7 @@ impl OfdmProcessor {
                     self.initial_coarse_applied = false;
                     self.coarse_freq_carriers = 0;
                     self.fine_freq_hz = 0.0;
+                    self.fine_acquired = false;
                     if !self.find_null_symbol() {
                         break;
                     }
@@ -737,15 +741,22 @@ impl OfdmProcessor {
         // already-known offset). The new residual is: raw estimate - current correction.
         let current_total_hz =
             self.fine_freq_hz + self.coarse_freq_carriers as f32 * CARRIER_DIFF as f32;
-        let residual_hz = raw_fine_freq - current_total_hz;
+        // The CP correlation only sees the offset modulo the carrier spacing:
+        // compare modulo it too, or a coarse offset makes every estimate look
+        // implausible.
+        let carrier = CARRIER_DIFF as f32;
+        let difference = raw_fine_freq - current_total_hz;
+        let residual_hz = difference - carrier * (difference / carrier).round();
 
-        // For the first frame, apply the full estimated offset immediately.
+        // For the first frame after (re)acquisition, apply the full estimated
+        // offset immediately.
         // For subsequent frames, only update if the estimate is plausible
         // (within ±200 Hz of the current estimate — larger deviations indicate
         // a timing error rather than a real frequency change).
-        if self.frame_count == 0 {
+        if !self.fine_acquired {
             // First frame: apply the full CP estimate as our correction
-            self.fine_freq_hz = raw_fine_freq;
+            self.fine_freq_hz += residual_hz;
+            self.fine_acquired = true;
             trace!(
                 raw_fine_freq = format!("{:.1}", raw_fine_freq),
                 "First frame: applying full CP frequency estimate"
@@ -1275,5 +1286,11 @@ mod tests {
                 "freq offset test (should be low for 3-carrier offset)"
             );
         }
+    }
+}
+
+impl Default for OfdmProcessor {
+    fn default() -> Self {
+        Self::new()
     }
 }
