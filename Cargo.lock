@@ -1062,6 +1062,25 @@ dependencies = [
 ]
 
 [[package]]
+name = "desperado-ffi"
+version = "0.5.2"
+dependencies = [
+ "chrono",
+ "crossbeam-channel",
+ "dabradio",
+ "desperado",
+ "fmradio",
+ "futures",
+ "hound",
+ "num-complex",
+ "rs-rtl",
+ "thiserror 2.0.21",
+ "tokio",
+ "uniffi",
+ "zstd",
+]
+
+[[package]]
 name = "digest"
 version = "0.10.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1310,6 +1329,7 @@ dependencies = [
  "crossterm",
  "desperado",
  "futures",
+ "hound",
  "num-complex",
  "ratatui",
  "rayon",
