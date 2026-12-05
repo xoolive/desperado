@@ -41,6 +41,7 @@ pub mod rtlsdr;
 pub mod sdr;
 #[cfg(feature = "soapy")]
 pub mod soapy;
+pub mod wav;
 pub mod wav_iq;
 
 /// Expand tilde (~) in path to home directory
@@ -485,7 +486,7 @@ impl std::str::FromStr for DeviceConfig {
         match scheme {
             #[cfg(feature = "rtlsdr")]
             "rtlsdr" => {
-                // Parse: rtlsdr://[device_index]?freq=...&rate=...&gain=...&bias_tee=...
+                // Parse: rtlsdr://[device_index]?freq=...&rate=...&gain=...&bias_tee=...&serial=...
                 let (device_part, query) = if let Some(q_pos) = rest.find('?') {
                     (&rest[..q_pos], &rest[q_pos + 1..])
                 } else {
@@ -506,6 +507,9 @@ impl std::str::FromStr for DeviceConfig {
                 let mut gain = Gain::Auto;
                 let mut bias_tee = false;
                 let mut ppm: i32 = 0;
+                // A dongle's USB serial number: the same dongle whatever the
+                // port or the order of enumeration.
+                let mut serial: Option<String> = None;
 
                 for param in query.split('&') {
                     if param.is_empty() {
@@ -535,6 +539,7 @@ impl std::str::FromStr for DeviceConfig {
                         "bias_tee" | "bias-tee" => {
                             bias_tee = kv[1].to_lowercase() == "true" || kv[1] == "1";
                         }
+                        "serial" => serial = Some(kv[1].to_string()),
                         "ppm" | "freq_correction" | "freq-correction" => {
                             ppm = kv[1]
                                 .parse::<i32>()
@@ -550,7 +555,14 @@ impl std::str::FromStr for DeviceConfig {
                     .ok_or_else(|| Error::other("Missing rate parameter".to_string()))?;
 
                 Ok(DeviceConfig::RtlSdr(rtlsdr::RtlSdrConfig {
-                    device: rtlsdr::DeviceSelector::Index(device_index),
+                    device: match serial {
+                        Some(serial) => rtlsdr::DeviceSelector::Filter {
+                            manufacturer: None,
+                            product: None,
+                            serial: Some(serial),
+                        },
+                        None => rtlsdr::DeviceSelector::Index(device_index),
+                    },
                     center_freq,
                     sample_rate,
                     gain,
@@ -1002,6 +1014,25 @@ impl IqSource {
         }
     }
 
+    /// Recordings: jumps to a sample. Compressed files cannot jump (false):
+    /// [`IqSource::skip_samples`] forward, or reopen.
+    pub fn seek(&mut self, sample: u64) -> error::Result<bool> {
+        match self {
+            IqSource::IqFile(source) => source.seek(sample).map(|_| true),
+            IqSource::WavIqFile(source) => source.seek(sample).map(|_| true),
+            _ => Ok(false),
+        }
+    }
+
+    /// Recordings: skips samples forward (false for other sources).
+    pub fn skip_samples(&mut self, samples: u64) -> error::Result<bool> {
+        match self {
+            IqSource::IqFile(source) => source.skip(samples).map(|_| true),
+            IqSource::IqZstdFile(source) => source.skip(samples).map(|_| true),
+            _ => Ok(false),
+        }
+    }
+
     /// Open a stereo signed-PCM16 WAV-IQ capture.
     ///
     /// The WAV header supplies the sample rate. The left channel is I and the
@@ -1202,6 +1233,17 @@ pub enum IqAsyncSource {
 }
 
 impl IqAsyncSource {
+    /// The sample rates the device supports, when it says (Airspy).
+    pub fn supported_sample_rates(&self) -> Option<Vec<u32>> {
+        match self {
+            #[cfg(feature = "airspy")]
+            IqAsyncSource::Airspy(source) => {
+                Some(source.supported_sample_rates().to_vec()).filter(|rates| !rates.is_empty())
+            }
+            _ => None,
+        }
+    }
+
     /// Retune center frequency on supported live SDR sources.
     pub fn tune(&self, _center_freq: u32) -> error::Result<()> {
         match self {
@@ -1565,6 +1607,32 @@ fn convert_bytes_to_complex(format: IqFormat, buffer: &[u8]) -> Vec<Complex<f32>
 
 #[cfg(test)]
 mod tests {
+
+    #[cfg(feature = "rtlsdr")]
+    #[test]
+    fn rtlsdr_uri_selects_a_dongle_by_serial() {
+        use std::str::FromStr;
+        let config =
+            DeviceConfig::from_str("rtlsdr://?serial=00000102&freq=116M&rate=2.4M").unwrap();
+        let DeviceConfig::RtlSdr(rtl) = config else {
+            panic!("an RTL-SDR")
+        };
+        assert_eq!(
+            rtl.device,
+            rtlsdr::DeviceSelector::Filter {
+                manufacturer: None,
+                product: None,
+                serial: Some("00000102".into())
+            }
+        );
+        let DeviceConfig::RtlSdr(rtl) =
+            DeviceConfig::from_str("rtlsdr://1?freq=116M&rate=2.4M").unwrap()
+        else {
+            panic!("an RTL-SDR")
+        };
+        assert_eq!(rtl.device, rtlsdr::DeviceSelector::Index(1));
+    }
+
     use super::*;
 
     #[test]

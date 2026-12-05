@@ -18,7 +18,7 @@ const WELLE_INTERMEDIATE_RATE: u32 = 4_096_000;
 /// in a flat passband; evaluated at the decimated rate so the cost is modest.
 const SELECTION_LPF_TAPS: usize = 255;
 
-pub(crate) struct DabResampler {
+pub struct DabResampler {
     path: Path,
 }
 
@@ -64,7 +64,7 @@ impl DabResampler {
     /// - ~2.4 MHz: direct polyphase resample (RTL-SDR)
     /// - ~3 MHz: resample to 4.096 MHz then halve
     /// - ~6 MHz: halve, resample to 4.096 MHz, halve (Airspy HF+)
-    pub(crate) fn new(input_rate_hz: u32) -> Result<Self, String> {
+    pub fn new(input_rate_hz: u32) -> Result<Self, String> {
         if input_rate_hz == 0 {
             return Err("Input sample rate must be non-zero".to_string());
         }
@@ -128,7 +128,7 @@ impl DabResampler {
         Ok(Self { path })
     }
 
-    pub(crate) fn process(&mut self, input: &[Complex<f32>]) -> Vec<Complex<f32>> {
+    pub fn process(&mut self, input: &[Complex<f32>]) -> Vec<Complex<f32>> {
         if input.is_empty() {
             return Vec::new();
         }

@@ -37,32 +37,16 @@
 use std::io;
 use std::path::Path;
 
-use super::input::IqInput;
 use desperado::IqFormat;
 
 use crate::audio::AudioOutput;
-use crate::decoders::{VorDemodulator, VorProcessor, VorRadial, metrics};
-use crate::device_uri::is_device_uri;
-use crate::timestamp_helpers::{resolve_file_start_unix, unix_now_seconds};
+use crate::decoders::VorRadial;
+use crate::receiver::{DumpOptions, MultiVorSource, ReceiverConfig};
 
-const DEFAULT_CHUNK_SAMPLES: usize = 262_144;
-
-enum TimestampBase {
-    FileStartUnix(f64),
-    LiveWallClock,
-}
-
+/// One VOR from a file or device: [`MultiVorSource`] with a single VOR,
+/// kept for its simpler constructor.
 pub struct VorSource {
-    source: IqInput,
-    demodulator: VorDemodulator,
-    vor_frequency: f64,
-    center_frequency: f64,
-    sample_count: usize,
-    window_iq_count: usize,
-    window_clip_count: usize,
-    timestamp_base: TimestampBase,
-    audio_output: Option<AudioOutput>,
-    processor: VorProcessor,
+    inner: MultiVorSource,
 }
 
 impl VorSource {
@@ -77,53 +61,25 @@ impl VorSource {
         morse_window_seconds: f64,
         debug_morse: bool,
     ) -> Result<Self, io::Error> {
-        let path_ref = path.as_ref();
-        let input = path_ref.to_string_lossy().to_string();
-        let center_freq_hz = (center_freq_mhz * 1e6).round() as u32;
-        let is_live = is_device_uri(&input);
-        let source = IqInput::open(
-            path_ref,
-            center_freq_hz,
-            sample_rate,
-            DEFAULT_CHUNK_SAMPLES,
+        let config = ReceiverConfig {
             format,
-        )?;
-        let timestamp_base = if is_live {
-            TimestampBase::LiveWallClock
-        } else {
-            TimestampBase::FileStartUnix(match source.start_unix() {
-                Some(start) => start,
-                None => resolve_file_start_unix(path_ref)?,
-            })
-        };
-
-        let demodulator = VorDemodulator::new(sample_rate);
-        let audio_rate = demodulator.audio_rate();
-
-        let processor = VorProcessor::new(
             window_seconds,
             morse_window_seconds,
-            audio_rate,
             debug_morse,
-        );
-
-        Ok(Self {
-            source,
-            demodulator,
-            vor_frequency: vor_freq_mhz * 1e6,
-            center_frequency: center_freq_mhz * 1e6,
-            sample_count: 0,
-            window_iq_count: 0,
-            window_clip_count: 0,
-            timestamp_base,
-            audio_output: None,
-            processor,
-        })
+            ..ReceiverConfig::new(
+                path.as_ref().to_string_lossy(),
+                sample_rate,
+                center_freq_mhz,
+            )
+        };
+        let mut inner = MultiVorSource::open(&config)?;
+        inner.add_vor(vor_freq_mhz, DumpOptions::none())?;
+        Ok(Self { inner })
     }
 
     /// Set audio output for morse ident playback.
     pub fn set_audio_output(&mut self, audio: AudioOutput) {
-        self.audio_output = Some(audio);
+        self.inner.set_audio_output(audio, None);
     }
 }
 
@@ -131,70 +87,6 @@ impl Iterator for VorSource {
     type Item = Result<VorRadial, io::Error>;
 
     fn next(&mut self) -> Option<Self::Item> {
-        loop {
-            let samples = match self.source.next() {
-                Some(Ok(s)) if s.is_empty() => return None,
-                Some(Ok(s)) => s,
-                Some(Err(e)) => return Some(Err(e)),
-                None => return None,
-            };
-
-            // Count I/Q clipping for signal quality metrics
-            let freq_offset = self.vor_frequency - self.center_frequency;
-            for sample in &samples {
-                self.window_iq_count += 1;
-                if sample.re.abs() >= 0.98 || sample.im.abs() >= 0.98 {
-                    self.window_clip_count += 1;
-                }
-            }
-
-            // Demodulate I/Q to baseband signals
-            let (var_30, ref_30, audio) = self.demodulator.demodulate(&samples, freq_offset);
-
-            // Stream audio to output if enabled
-            if let Some(ref mut audio_out) = self.audio_output
-                && let Err(e) = audio_out.write_morse(&audio, self.demodulator.audio_rate())
-            {
-                return Some(Err(e));
-            }
-
-            self.sample_count += samples.len();
-
-            // Accumulate signals into processor
-            if self.processor.accumulate(&audio, &var_30, &ref_30) {
-                // Window is ready - emit radial measurement
-                let audio_rate = self.demodulator.audio_rate();
-                let clipping_ratio = if self.window_iq_count > 0 {
-                    Some(self.window_clip_count as f64 / self.window_iq_count as f64)
-                } else {
-                    None
-                };
-
-                let elapsed = self.sample_count as f64 / self.demodulator.sample_rate;
-                let timestamp = match self.timestamp_base {
-                    TimestampBase::FileStartUnix(t0) => t0 + elapsed,
-                    TimestampBase::LiveWallClock => unix_now_seconds(),
-                };
-
-                if let Some(output) =
-                    self.processor
-                        .emit(timestamp, clipping_ratio, self.window_iq_count, audio_rate)
-                {
-                    self.window_iq_count = 0;
-                    self.window_clip_count = 0;
-
-                    let vor_radial = VorRadial::new(
-                        metrics::round_decimals(timestamp, 5),
-                        metrics::round_decimals(output.radial, 2),
-                        self.vor_frequency / 1e6,
-                    )
-                    .with_quality(output.signal_quality)
-                    .with_ident(output.ident)
-                    .with_morse_debug(output.morse_debug);
-
-                    return Some(Ok(vor_radial));
-                }
-            }
-        }
+        self.inner.next()
     }
 }

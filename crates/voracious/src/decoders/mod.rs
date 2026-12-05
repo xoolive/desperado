@@ -33,5 +33,5 @@ pub use vor::{
     VOR_MORSE_BPF_HIGH, VOR_MORSE_BPF_LOW, VOR_MORSE_BPF_ORDER, VOR_REF_SUB_BPF_HIGH,
     VOR_REF_SUB_BPF_LOW, VOR_REF_SUB_BPF_ORDER, VOR_SAMPLE_RATE_1_8M, VOR_VAR_SUB_BPF_HIGH,
     VOR_VAR_SUB_BPF_LOW, VOR_VAR_SUB_BPF_ORDER, VorDemodulator, VorProcessor, VorProcessorOutput,
-    VorRadial, calculate_radial, calculate_radial_vortrack, decode_morse_ident,
+    VorRadial, calculate_radial, calculate_radial_vortrack, channel_decimation, decode_morse_ident,
 };

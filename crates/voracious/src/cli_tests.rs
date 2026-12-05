@@ -82,3 +82,66 @@ fn capture_utc_is_invariant_under_compression_and_works_for_rtl() {
         }
     }
 }
+
+#[test]
+fn several_vors_audio_choice_and_dumps() {
+    let c = Cli::try_parse_from([
+        "voracious",
+        "x.sdriq",
+        "-v",
+        "115.1M",
+        "-v",
+        "115.3M",
+        "--audio",
+        "115.3M",
+        "--wav",
+        "out",
+        "--iq",
+        "out",
+    ])
+    .unwrap();
+    assert_eq!(c.vor_freq, vec![115.1, 115.3]);
+    assert_eq!(c.audio, Some(Some(115.3)));
+    let dumps = c.dumps().unwrap();
+    assert!(dumps.wav && dumps.iq && !dumps.jsonl);
+    assert_eq!(dumps.directory, PathBuf::from("out"));
+
+    let first = Cli::try_parse_from(["voracious", "x.sdriq", "-v", "115.1M", "--audio"]).unwrap();
+    assert_eq!(first.audio, Some(None));
+    let none = Cli::try_parse_from(["voracious", "x.sdriq", "-v", "115.1M"]).unwrap();
+    assert_eq!(none.audio, None);
+    assert!(none.dumps().unwrap().is_empty());
+
+    let split = Cli::try_parse_from([
+        "voracious",
+        "x.sdriq",
+        "-v",
+        "115.1M",
+        "--wav",
+        "a",
+        "--iq",
+        "b",
+    ])
+    .unwrap();
+    assert!(split.dumps().is_err());
+}
+
+#[test]
+fn live_centre_lies_between_the_vors_clear_of_the_dc_spike() {
+    let c = Cli::try_parse_from([
+        "voracious",
+        "rtlsdr://",
+        "-v",
+        "115.1M",
+        "-v",
+        "115.3M",
+        "-s",
+        "1.8M",
+    ])
+    .unwrap();
+    let (_, center, _) = resolve_iq_settings(&c).unwrap();
+    assert!((center - 115.2).abs() < 1e-6);
+    let one = Cli::try_parse_from(["voracious", "rtlsdr://", "-v", "116M", "-s", "2.4M"]).unwrap();
+    let (_, center, _) = resolve_iq_settings(&one).unwrap();
+    assert!((center - 116.0).abs() >= 0.03 - 1e-9);
+}

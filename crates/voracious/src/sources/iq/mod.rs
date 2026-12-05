@@ -4,7 +4,7 @@
 //! with integrated VOR and ILS Localizer demodulation and signal quality analysis.
 
 pub mod ils_loc;
-mod input;
+pub(crate) mod input;
 pub mod vor;
 
 pub use ils_loc::IlsLocalizerSource;

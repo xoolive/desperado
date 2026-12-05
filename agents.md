@@ -353,7 +353,7 @@ Update changelog.md after fixing issues
 | -------------------------------------------------------------------------- | --------- | -------------------------------------------------- | ---------------------------------------------------------- |
 | `decode_adsb/gqrx_20260127_141546_1090000000_6000000_fc.raw`               | jet1090   | ADS-B Mode-S decoding (1090 MHz)                   | `jet1090 file`                                             |
 | `decode_ais/ais_paris_162m_288k.bin`                                       | ship162   | AIS Maritime receiver (162 MHz)                    | `ship162 file`                                             |
-| `decode_dab/dab_12A_2min.iq`                                               | dabradio  | DAB+ OFDM and audio decode (Band III, Channel 12A) | `dabradiod --input file`                                   |
+| `decode_dab/rtlsdr_20260313_222721_223936000_2048000_cu8_12A.iq`                                               | dabradio  | DAB+ OFDM and audio decode (Band III, Channel 12A) | `dabradiod --input file`                                   |
 | `decode_fm/rtlsdr_20210215_103300000_1102500_cu8.bin`                      | fmradio   | FM stereo + RDS decoding (110.25 MHz)              | `fmradio --center-freq 110.25M --sample-rate 1102500 file` |
 | `decode_datalink/rtlsdr_136850000_1050000_dumpvdl_6min.rtl`                | datalink  | VDL2 aviation datalink decoder (136.85 MHz)        | `dumpvdl2 -r file`                                         |
 | `decode_datalink/sdruno_129535000_2000000_acars_83s_20200908_152020Z.cs16` | datalink  | Vanilla ACARS decoder (129.535 MHz)                | `acarsdec -r file`                                         |
@@ -365,7 +365,7 @@ Update changelog.md after fixing issues
 
 - [ ] jet1090 can decode ADS-B messages from `decode_adsb/gqrx_*.raw`
 - [ ] ship162 can decode AIS packets from `decode_ais/ais_paris_*.bin`
-- [ ] dabradio produces valid audio from `decode_dab/dab_12A_2min.iq`
+- [ ] dabradio produces valid audio from `decode_dab/rtlsdr_20260313_222721_223936000_2048000_cu8_12A.iq`
 - [ ] fmradio decodes FM + RDS correctly from `decode_fm/rtlsdr_*.bin`
   - **Audio Quality:** Clear, intelligible audio output (no artifacts, timing glitches, or stuttering)
   - **RDS Decoding:** Valid RDS blocks detected and groups decoded (use `-vv` or `--tui` to see output)

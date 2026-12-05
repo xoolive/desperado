@@ -42,6 +42,9 @@ pub enum CaptureConvention {
     RtlSdr,
     /// `airspy_<YYYYMMDD>_<HHMMSS>_<freqHz>_<rateHz>_<fmt>[_...]`
     Airspy,
+    /// `iq_<YYYYMMDD>_<HHMMSS>_<freqHz>_<rateHz>_<fmt>[_...]`: any receiver,
+    /// for captures renamed after the fact (SDRconnect, SDR#, …).
+    Iq,
 }
 
 /// Capture parameters recovered from a file name. Fields a convention does
@@ -74,6 +77,7 @@ pub fn parse_capture_filename(path: impl AsRef<Path>) -> Option<CaptureMeta> {
         "sdruno" => parse_sdruno(&parts),
         "rtlsdr" => parse_rtlsdr(path, &parts),
         "airspy" => parse_timestamped_raw(&parts, CaptureConvention::Airspy),
+        "iq" => parse_timestamped_raw(&parts, CaptureConvention::Iq),
         _ => None,
     }
 }
@@ -244,6 +248,21 @@ mod tests {
 
     fn at(secs: u64) -> Option<SystemTime> {
         Some(UNIX_EPOCH + Duration::from_secs(secs))
+    }
+
+    #[test]
+    fn neutral_iq_names_carry_their_settings() {
+        let meta =
+            parse_capture_filename("iq_20260922_151528_227400000_2048000_cs16_12C_NPO.iq.zst")
+                .unwrap();
+        assert_eq!(meta.convention, CaptureConvention::Iq);
+        assert_eq!(meta.center_freq_hz, Some(227_400_000));
+        assert_eq!(meta.sample_rate_hz, Some(2_048_000));
+        assert_eq!(meta.format, Some(IqFormat::Cs16));
+        assert!(meta.start.is_some());
+        let wav =
+            parse_capture_filename("iq_20211216_142644_225648000_2048000_cs16_12B.wav").unwrap();
+        assert_eq!(wav.center_freq_hz, Some(225_648_000));
     }
 
     #[test]

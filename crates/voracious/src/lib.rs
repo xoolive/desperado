@@ -7,6 +7,7 @@ pub mod audio;
 pub mod decoders;
 pub mod device_uri;
 pub mod dsp_utils;
+pub mod receiver;
 pub mod sdriq;
 pub mod sources;
 pub mod timestamp_helpers;
@@ -16,5 +17,8 @@ pub use decoders::{
     error::{Error, Result},
 };
 pub use desperado::IqFormat;
+pub use receiver::{
+    DumpOptions, MultiVorSource, ReceiverConfig, ReceiverEvent, VorChannels, VorReceiver,
+};
 pub use sources::iq::{IlsLocalizerSource, VorSource};
 pub use sources::wav::{WavIlsLocalizerSource, WavVorSource};

@@ -1,0 +1,39 @@
+[package]
+name = "desperado-ffi"
+description = "Swift (UniFFI) bindings for desperado: a radio session (file or SDR, spectrum, I/Q recording) and its decoders (FM, DAB)"
+publish = false
+version.workspace = true
+edition.workspace = true
+authors.workspace = true
+license.workspace = true
+repository.workspace = true
+
+[lib]
+# Linked by applications through their own static library, with their
+# other bindings (one Rust runtime).
+crate-type = ["lib", "staticlib"]
+name = "desperado_ffi"
+
+[[bin]]
+name = "uniffi-bindgen"
+path = "src/bindgen.rs"
+required-features = ["bindgen"]
+doc = false
+
+[features]
+bindgen = ["uniffi/cli"]
+
+[dependencies]
+desperado = { version = "0.5.2", path = "../desperado", features = ["rtlsdr", "airspy", "spectrum"] }
+fmradio = { path = "../fmradio" }
+dabradio = { path = "../dabradio", default-features = false }
+rs-rtl = { path = "../rs-rtl" }
+num-complex = "0.4"
+futures = "0.3"
+tokio = { version = "1", features = ["rt", "time"] }
+crossbeam-channel = "0.5"
+chrono = "0.4"
+thiserror = "2.0"
+uniffi = "0.33"
+zstd = "0.14"
+hound = "3.5"

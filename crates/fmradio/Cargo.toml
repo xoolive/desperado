@@ -36,10 +36,13 @@ tracing-subscriber = "0.3"
 tokio = { version = "1.52", features = ["full"] }
 futures = "0.3"
 crossbeam = "0.8"
-rayon = "1.12"
 ratatui = "0.30"
 crossterm = "0.29"
 
 [features]
 soapy = ["desperado/soapy"]
 test-fixtures = []
+
+[dev-dependencies]
+hound = "3.5"
+desperado = { version = "0.5.2", path = "../desperado", features = ["spectrum"] }

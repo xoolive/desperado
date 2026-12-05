@@ -8,9 +8,13 @@
 
 pub mod fm;
 pub mod rds;
+pub mod receiver;
 pub mod resampler;
+pub mod scan;
 
 // Re-export main types for convenience
 pub use fm::{DeemphasisFilter, PhaseExtractor};
 pub use rds::{RdsDecoder, RdsParser, RdsResamplerCustom, StereoDecoderPLL};
+pub use receiver::{FmOutput, FmReceiver, RdsInfo};
 pub use resampler::AdaptiveResampler;
+pub use scan::{Candidate, FmBand, find_stations};

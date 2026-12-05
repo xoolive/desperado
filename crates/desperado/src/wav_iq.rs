@@ -42,6 +42,23 @@ impl WavIqReader {
         })
     }
 
+    /// Jumps to an I/Q sample.
+    pub fn seek(&mut self, sample: u64) -> error::Result<()> {
+        let frame =
+            u32::try_from(sample).map_err(|_| error::Error::format("beyond the WAV file"))?;
+        self.reader.seek(frame)?;
+        Ok(())
+    }
+
+    /// The I/Q samples in the file.
+    pub fn len(&self) -> u64 {
+        self.reader.duration() as u64
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.len() == 0
+    }
+
     /// Sample rate declared by the WAV header.
     pub fn sample_rate(&self) -> u32 {
         self.sample_rate

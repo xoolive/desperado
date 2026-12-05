@@ -200,6 +200,90 @@ use crate::dsp_utils::{envelope, hilbert_transform};
 use desperado::dsp::filters::ButterworthFilter;
 use desperado::dsp::iir::{filtfilt_bandpass, filtfilt_lowpass};
 
+/// The decimation from an I/Q rate to a VOR channel's: the largest factor
+/// dividing the rate that keeps at least 48 kS/s, so that the channel's rate
+/// is an integer (1.8 MS/s → 36, 50 kS/s; 2.4 MS/s → 50, 48 kS/s;
+/// 2.048 MS/s → 40, 51.2 kS/s; 384 kS/s → 8, 48 kS/s).
+pub fn channel_decimation(sample_rate: u32) -> u32 {
+    let most = (sample_rate / 48_000).max(1);
+    (1..=most)
+        .rev()
+        .find(|&d| sample_rate.is_multiple_of(d))
+        .unwrap_or(1)
+}
+
+/// A lowpass FIR evaluated only at the decimated instants: the channel
+/// filter of each VOR, from the I/Q rate to its own.
+///
+/// Windowed sinc (Blackman, about 74 dB of rejection), cut at 22 kHz with a
+/// transition of about 20 kHz: flat over the VOR's ±11 kHz (9960 Hz
+/// subcarrier, ±480 Hz deviation, ±1 %), and what folds onto it after
+/// decimation (≥ 37 kHz away at 48 kS/s) rejected. Its cost is the taps
+/// times the *output* rate: about 50 M products per second at 1.8 MS/s,
+/// against 440 M for the two full-rate filters it replaces.
+#[derive(Debug, Clone)]
+struct DecimatingFir {
+    taps: Vec<f32>,
+    factor: usize,
+    /// The last `taps - 1` samples, for the next chunk.
+    history: Vec<Complex<f32>>,
+    /// Where the next output falls, counted in samples after the history.
+    next: usize,
+}
+
+impl DecimatingFir {
+    const CUTOFF: f64 = 22_000.0;
+    const TRANSITION: f64 = 20_000.0;
+
+    fn new(sample_rate: f64, factor: usize) -> Self {
+        let count = ((5.5 * sample_rate / Self::TRANSITION).ceil() as usize).max(3) | 1;
+        let fc = (Self::CUTOFF / sample_rate).min(0.5);
+        let middle = (count - 1) as f64 / 2.0;
+        let mut taps: Vec<f64> = (0..count)
+            .map(|n| {
+                let k = n as f64 - middle;
+                let sinc = if k == 0.0 {
+                    2.0 * fc
+                } else {
+                    (2.0 * PI * fc * k).sin() / (PI * k)
+                };
+                let w = 2.0 * PI * n as f64 / (count - 1) as f64;
+                sinc * (0.42 - 0.5 * w.cos() + 0.08 * (2.0 * w).cos())
+            })
+            .collect();
+        let sum: f64 = taps.iter().sum();
+        taps.iter_mut().for_each(|t| *t /= sum);
+        Self {
+            taps: taps.into_iter().map(|t| t as f32).collect(),
+            factor,
+            history: vec![Complex::new(0.0, 0.0); count - 1],
+            next: 0,
+        }
+    }
+
+    fn process(&mut self, input: &[Complex<f32>]) -> Vec<Complex<f32>> {
+        let span = self.taps.len();
+        let mut buffer = std::mem::take(&mut self.history);
+        buffer.extend_from_slice(input);
+        let mut out = Vec::with_capacity(input.len() / self.factor + 1);
+        // An output at buffer index n uses buffer[n + 1 - span ..= n].
+        let mut n = span - 1 + self.next;
+        while n < buffer.len() {
+            let window = &buffer[n + 1 - span..=n];
+            let (mut re, mut im) = (0.0f32, 0.0f32);
+            for (t, x) in self.taps.iter().zip(window) {
+                re += t * x.re;
+                im += t * x.im;
+            }
+            out.push(Complex::new(re, im));
+            n += self.factor;
+        }
+        self.next = n - buffer.len();
+        self.history = buffer.split_off(buffer.len() - (span - 1));
+        out
+    }
+}
+
 /// Sample rate constants for VOR decoding
 pub const VOR_SAMPLE_RATE_1_8M: u32 = 1_800_000;
 pub const VOR_AUDIO_TARGET_RATE: f64 = 48_000.0;
@@ -207,13 +291,12 @@ pub const VOR_AUDIO_TARGET_RATE: f64 = 48_000.0;
 pub struct VorDemodulator {
     pub sample_rate: f64,
     audio_rate: f64,
-    decim_factor: usize,
-    decim_phase: usize,
-    mixer_phase: f64,
+    /// Shifts the VOR to 0 Hz: a unit phasor turned by each sample.
+    oscillator: Complex<f64>,
+    /// Lowpass and decimation of the shifted I/Q to the channel's rate.
+    channel: DecimatingFir,
 
     // Filters
-    baseband_lpf: ButterworthFilter,
-    audio_lpf: ButterworthFilter,
     ref_sub_bpf: ButterworthFilter,
     var_30_lpf: ButterworthFilter,
     ref_30_lpf: ButterworthFilter,
@@ -228,27 +311,14 @@ pub struct VorDemodulator {
 impl VorDemodulator {
     pub fn new(sample_rate: u32) -> Self {
         let sample_rate_f = sample_rate as f64;
-        let decim_factor = ((sample_rate_f / VOR_DECIMATION_TARGET_RATE).round() as usize).max(1);
-        let audio_rate = sample_rate_f / decim_factor as f64;
+        let factor = channel_decimation(sample_rate);
+        let audio_rate = (sample_rate / factor) as f64;
 
         Self {
             sample_rate: sample_rate_f,
             audio_rate,
-            decim_factor,
-            decim_phase: 0,
-            mixer_phase: 0.0,
-
-            baseband_lpf: ButterworthFilter::lowpass(
-                VOR_BASEBAND_LPF_CUTOFF,
-                sample_rate_f,
-                VOR_BASEBAND_LPF_ORDER,
-            ),
-
-            audio_lpf: ButterworthFilter::lowpass(
-                VOR_AUDIO_LPF_CUTOFF,
-                sample_rate_f,
-                VOR_AUDIO_LPF_ORDER,
-            ),
+            oscillator: Complex::new(1.0, 0.0),
+            channel: DecimatingFir::new(sample_rate_f, factor as usize),
 
             ref_sub_bpf: ButterworthFilter::bandpass(
                 VOR_REF_SUB_BPF_LOW,
@@ -302,52 +372,56 @@ impl VorDemodulator {
         iq_samples: &[Complex<f32>],
         freq_offset: f64,
     ) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
-        if iq_samples.is_empty() {
-            return (Vec::new(), Vec::new(), Vec::new());
-        }
-
-        // 1. Frequency shift to baseband
-        let phase_step = -2.0 * PI * freq_offset / self.sample_rate;
-        let iq_shifted: Vec<Complex<f32>> = iq_samples
-            .iter()
-            .map(|&sample| {
-                let shift = Complex::from_polar(1.0, self.mixer_phase as f32);
-                self.mixer_phase = (self.mixer_phase + phase_step).rem_euclid(2.0 * PI);
-                sample * shift
-            })
-            .collect();
-
-        // 2. Lowpass filter
-        let iq_filtered = self.baseband_lpf.filter_complex(&iq_shifted);
-
-        // 3. AM demodulation from carrier envelope
-        let am_signal: Vec<f64> = iq_filtered.iter().map(|c| c.norm() as f64).collect();
-
-        // 4. Audio lowpass filter. Keep DC here: subtracting each chunk's mean
-        // introduces boundary steps and changes the 30 Hz signal for short chunks.
-        // The downstream AC/subcarrier extraction rejects the carrier DC.
-        let audio = self.audio_lpf.filter(&am_signal);
-
-        // 5. Decimate on a single sample grid across all calls (including chunks
-        // shorter than the decimation factor).
-        let audio_decimated = self.decimate_audio(&audio);
-
-        // 6 & 7. Extract subcarriers and 30 Hz components
-        let (var_30, ref_30) = self.extract_subcarriers_and_30hz(&audio_decimated);
-
-        (var_30, ref_30, audio_decimated)
+        let (var_30, ref_30, audio, _) = self.demodulate_channel(iq_samples, freq_offset);
+        (var_30, ref_30, audio)
     }
 
-    fn decimate_audio(&mut self, audio: &[f64]) -> Vec<f64> {
-        let first = (self.decim_factor - self.decim_phase) % self.decim_factor;
-        let output = audio
+    /// As [`demodulate`](Self::demodulate), also returning the channel's
+    /// baseband: the I/Q samples shifted to the VOR, lowpass filtered and
+    /// decimated to [`channel_rate`](Self::channel_rate), ready to be kept.
+    #[allow(clippy::type_complexity)]
+    pub fn demodulate_channel(
+        &mut self,
+        iq_samples: &[Complex<f32>],
+        freq_offset: f64,
+    ) -> (Vec<f64>, Vec<f64>, Vec<f64>, Vec<Complex<f32>>) {
+        if iq_samples.is_empty() {
+            return (Vec::new(), Vec::new(), Vec::new(), Vec::new());
+        }
+
+        // 1. Shift the VOR to 0 Hz: one complex product per sample, the
+        // phasor renormalised per chunk (no sine or cosine per sample).
+        let step = Complex::from_polar(1.0, -2.0 * PI * freq_offset / self.sample_rate);
+        let mut z = self.oscillator;
+        let shifted: Vec<Complex<f32>> = iq_samples
             .iter()
-            .skip(first)
-            .step_by(self.decim_factor)
-            .copied()
+            .map(|&x| {
+                let y = x * Complex::new(z.re as f32, z.im as f32);
+                z *= step;
+                y
+            })
             .collect();
-        self.decim_phase = (self.decim_phase + audio.len()) % self.decim_factor;
-        output
+        self.oscillator = z / z.norm();
+
+        // 2. Lowpass and decimate to the channel's rate (≥ 48 kS/s), the
+        // filter evaluated at the output instants only.
+        let baseband = self.channel.process(&shifted);
+
+        // 3. AM demodulation from the carrier envelope, at the channel's rate.
+        // Keep DC here: subtracting each chunk's mean introduces boundary
+        // steps; the downstream extraction rejects the carrier level.
+        let audio: Vec<f64> = baseband.iter().map(|c| c.norm() as f64).collect();
+
+        // 4. Subcarriers and 30 Hz components
+        let (var_30, ref_30) = self.extract_subcarriers_and_30hz(&audio);
+
+        (var_30, ref_30, audio, baseband)
+    }
+
+    /// The channel's rate, samples per second: the I/Q rate over
+    /// [`channel_decimation`].
+    pub fn channel_rate(&self) -> u32 {
+        self.audio_rate as u32
     }
 
     /// Extract subcarrier signals and their 30 Hz modulation from audio samples.

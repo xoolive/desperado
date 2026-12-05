@@ -36,16 +36,11 @@
 //! ```
 
 use crossbeam::channel;
-use desperado::dsp::{
-    DspBlock, afc::SquareFreqOffsetCorrection, decimator::Decimator, filters::LowPassFir,
-    rotate::Rotate,
-};
-use fmradio::fm::{DeemphasisFilter, PhaseExtractor};
-use fmradio::rds::{RdsDecoder, RdsResamplerCustom, StereoDecoderPLL};
+use desperado::wav::{WavFormat, WavWriter};
+use fmradio::{FmReceiver, RdsInfo};
 use futures::StreamExt;
 use ratatui::style::{Color, Modifier, Style};
-use std::f32::consts::PI;
-use std::io::{Write, stderr, stdout};
+use std::io::{Write, stderr};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -59,7 +54,7 @@ use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use desperado::rtlsdr::RtlSdrMessage;
 use desperado::sdr::{gain_steps_for_source, is_device_uri};
-use desperado::{DeviceConfig, Gain, IqAsyncSource, IqFormat, iq_level_dbfs};
+use desperado::{DeviceConfig, Gain, IqAsyncSource, IqFormat};
 
 use ratatui::{
     Terminal, TerminalOptions, Viewport,
@@ -69,7 +64,7 @@ use ratatui::{
     widgets::{Block, Borders, Paragraph},
 };
 use rubato::{
-    Adjustable, Async, FixedAsync, Resampler, SincInterpolationParameters, SincInterpolationType,
+    Async, FixedAsync, Resampler, SincInterpolationParameters, SincInterpolationType,
     WindowFunction, audioadapter_buffers::direct::InterleavedSlice,
 };
 use tinyaudio::prelude::*;
@@ -132,6 +127,10 @@ struct Args {
     /// for optimal RDS decoding with redsea
     #[arg(long)]
     resample_out: Option<u32>,
+
+    /// Write demodulated audio to a 48 kHz 16-bit WAV file.
+    #[arg(long)]
+    wav: Option<std::path::PathBuf>,
 }
 
 impl Args {
@@ -215,13 +214,14 @@ fn resolve_input_args(args: &mut Args) -> desperado::Result<()> {
     IqFormat::from_str(&format)
         .map_err(|error| std::io::Error::other(format!("Invalid format: {error}")))?;
 
-    // The historical device default tunes 200 kHz above the station and
-    // digitally shifts back. A filename-aware file defaults to its actual
-    // capture-center delta instead; an on-station recording therefore uses 0.
+    // The offset is the station frequency relative to the capture center.
+    // Positive values shift an above-center station down; negative values
+    // shift a below-center station up. A filename-aware file therefore uses
+    // target minus capture center, while an on-center recording uses 0.
     let offset = if let Some(offset) = args.offset_freq {
         offset
     } else if let Some(meta) = metadata {
-        i32::try_from(i64::from(meta.center_freq_hz) - i64::from(target_center)).map_err(|_| {
+        i32::try_from(i64::from(target_center) - i64::from(meta.center_freq_hz)).map_err(|_| {
             std::io::Error::other("capture/target frequency difference exceeds i32 range")
         })?
     } else {
@@ -246,8 +246,6 @@ fn resolve_input_args(args: &mut Args) -> desperado::Result<()> {
     Ok(())
 }
 
-const FM_BANDWIDTH: f32 = 240_000.0;
-const MONO_SIGNAL_BW: f32 = 15_000.0;
 const AUDIO_RATE: usize = 48_000;
 
 #[derive(Default, Clone)]
@@ -269,6 +267,19 @@ struct TuiState {
     rds_ct: String,
     /// None = auto gain, Some(db) = manual gain in dB
     gain: Option<f64>,
+}
+
+impl TuiState {
+    fn show_rds(&mut self, rds: &RdsInfo) {
+        self.rds_total_blocks = u64::from(rds.blocks_checked);
+        self.rds_valid_blocks = u64::from(rds.blocks);
+        self.rds_groups = u64::from(rds.groups);
+        self.rds_ps = rds.station.clone().unwrap_or_default();
+        self.rds_rt = rds.radio_text.clone().unwrap_or_default();
+        self.rds_pi = rds.pi;
+        self.rds_af_list = rds.alternative_frequencies.clone();
+        self.rds_ct = rds.clock.clone().unwrap_or_default();
+    }
 }
 
 fn spawn_inline_tui(
@@ -578,6 +589,11 @@ async fn main() -> desperado::Result<()> {
     );
 
     let channels = if args.tui || initial_stereo { 2 } else { 1 };
+    let mut wav_writer = args
+        .wav
+        .as_deref()
+        .map(|path| WavWriter::create(path, AUDIO_RATE as u32, channels as u16, WavFormat::Pcm16))
+        .transpose()?;
 
     // Setup audio output - larger buffer for file playback to prevent underruns
     let is_file_source = is_file_like_source(&args.source);
@@ -650,77 +666,40 @@ async fn main() -> desperado::Result<()> {
         }
     });
 
-    let mut rotate =
-        Rotate::new(-2.0 * PI * args.offset_freq_hz() as f32 / args.sample_rate_hz() as f32);
-    let mut phase_extractor = PhaseExtractor::new();
-    let factor = (args.sample_rate_hz() as f32 / FM_BANDWIDTH).round() as usize;
-    let mut decimator = Decimator::new(factor);
-
-    // IMPORTANT: Calculate actual decimated sample rate
-    // factor = round(2000000 / 240000) = 8, so actual rate = 2000000 / 8 = 250000
-    let actual_mpx_rate = args.sample_rate_hz() as f32 / factor as f32;
-    info!(
-        "[DSP] Decimation factor: {}, actual MPX rate: {} Hz (target was {} Hz)",
-        factor, actual_mpx_rate, FM_BANDWIDTH
+    // The device is tuned `offset` below the station.
+    let tuning_hz = tuning_freq_from_center(current_center_hz, args.offset_freq_hz());
+    let mut fm = FmReceiver::new(
+        args.sample_rate_hz(),
+        tuning_hz as f64,
+        current_center_hz as f64,
     );
+    fm.set_afc(args.afc);
+    fm.stereo_enabled = initial_stereo;
+    // Outside the dashboard, RDS groups go to the log as JSON (-v).
+    fm.set_rds_log(!args.tui);
+    if args.raw_out {
+        fm.audio_enabled = false;
+        fm.mpx_enabled = true;
+    }
+    info!("[DSP] MPX rate: {} Hz", fm.mpx_rate());
     if let Ok(mut s) = tui_state.lock() {
-        s.mpx_rate_hz = actual_mpx_rate;
+        s.mpx_rate_hz = fm.mpx_rate();
     }
 
-    let n = 2048;
-    let window = 64;
-    let mut afc = SquareFreqOffsetCorrection::with_params(n, window, false);
-
-    let lowpass_fir = LowPassFir::new(MONO_SIGNAL_BW, actual_mpx_rate, 256);
-
-    let run_result = if args.tui || initial_stereo {
-        info!("Running stereo FM demodulator with RDS...");
-        run_stereo(
-            &mut iq_source,
-            &args,
-            &mut rotate,
-            &mut phase_extractor,
-            &mut decimator,
-            &mut afc,
-            &lowpass_fir,
-            actual_mpx_rate,
-            tx.clone(),
-            if args.tui {
-                Some(tui_state.clone())
-            } else {
-                None
-            },
-            args.tui,
-            stereo_enabled.clone(),
-            &mut adjust_rx,
-            &mut current_center_hz,
-            app_running.clone(),
-        )
-        .await
-    } else {
-        info!("Running mono FM demodulator...");
-        run_mono(
-            &mut iq_source,
-            &args,
-            &mut rotate,
-            &mut phase_extractor,
-            &mut decimator,
-            &mut afc,
-            &lowpass_fir,
-            actual_mpx_rate,
-            tx.clone(),
-            if args.tui {
-                Some(tui_state.clone())
-            } else {
-                None
-            },
-            args.tui,
-            &mut adjust_rx,
-            &mut current_center_hz,
-            app_running.clone(),
-        )
-        .await
-    };
+    let run_result = run(
+        &mut iq_source,
+        &args,
+        &mut fm,
+        channels,
+        tx.clone(),
+        wav_writer.as_mut(),
+        args.tui.then(|| tui_state.clone()),
+        stereo_enabled.clone(),
+        &mut adjust_rx,
+        &mut current_center_hz,
+        app_running.clone(),
+    )
+    .await;
 
     if is_file_source && !args.no_audio && app_running.load(Ordering::Relaxed) {
         let drain_start = Instant::now();
@@ -743,6 +722,9 @@ async fn main() -> desperado::Result<()> {
         warn!(%error, "Unable to stop IQ source cleanly");
     }
 
+    if let Some(writer) = wav_writer.take() {
+        writer.finish()?;
+    }
     run_result
 }
 
@@ -886,253 +868,28 @@ fn ensure_tuning_query(
     (out, effective_gain)
 }
 
+/// The demodulation loop: chunks to the receiver, its audio to the sound
+/// card (a file's pace set by the audio queue) and the WAV file, its RDS to
+/// the dashboard; retuning and gain from the dashboard.
 #[allow(clippy::too_many_arguments)]
-async fn run_mono(
+async fn run(
     iq_source: &mut IqAsyncSource,
     args: &Args,
-    rotate: &mut Rotate,
-    phase_extractor: &mut PhaseExtractor,
-    decimator: &mut Decimator,
-    afc: &mut SquareFreqOffsetCorrection,
-    lowpass_fir: &LowPassFir,
-    mpx_sample_rate: f32,
+    fm: &mut FmReceiver,
+    channels: usize,
     tx: channel::Sender<f32>,
+    mut wav_writer: Option<&mut WavWriter>,
     tui_state: Option<Arc<Mutex<TuiState>>>,
-    tui_mode: bool,
-    adjust_rx: &mut tokio::sync::mpsc::UnboundedReceiver<RtlSdrMessage>,
-    current_center_hz: &mut u32,
-    running: Arc<AtomicBool>,
-) -> desperado::Result<()> {
-    let mut deemphasis = DeemphasisFilter::new(mpx_sample_rate, 50e-6);
-    let mut audio_resample =
-        AudioAdaptiveResampler::new(AUDIO_RATE as f64 / mpx_sample_rate as f64, 1, 1, !tui_mode);
-
-    let mut agc_gain = 0.5f32;
-    let mut settle_drop_chunks = 0usize;
-    const AGC_ATTACK: f32 = 0.999;
-    const AGC_RELEASE: f32 = 0.9999;
-
-    let is_file_source = is_file_like_source(&args.source);
-    while let Some(chunk) = next_while_running(iq_source, &running).await {
-        if !running.load(Ordering::Relaxed) {
-            break;
-        }
-
-        // Check for control messages (non-blocking)
-        while let Ok(msg) = adjust_rx.try_recv() {
-            match msg {
-                RtlSdrMessage::Frequency(desired_center)
-                    if desired_center != *current_center_hz =>
-                {
-                    let tuning_freq =
-                        tuning_freq_from_center(desired_center, args.offset_freq_hz());
-                    match iq_source.tune(tuning_freq) {
-                        Ok(()) => {
-                            *current_center_hz = desired_center;
-                            // Reset DSP state so demod/RDS reacquires on the new station.
-                            *rotate = Rotate::new(
-                                -2.0 * PI * args.offset_freq_hz() as f32
-                                    / args.sample_rate_hz() as f32,
-                            );
-                            phase_extractor.reset();
-                            decimator.reset();
-                            deemphasis.reset();
-                            audio_resample = AudioAdaptiveResampler::new(
-                                AUDIO_RATE as f64 / mpx_sample_rate as f64,
-                                1,
-                                1,
-                                !tui_mode,
-                            );
-                            agc_gain = 0.5;
-                            if let Some(state) = &tui_state
-                                && let Ok(mut s) = state.lock()
-                            {
-                                s.center_freq_hz = desired_center;
-                            }
-                            settle_drop_chunks = 4;
-                        }
-                        Err(e) => {
-                            warn!("Retune failed: {}", e);
-                        }
-                    }
-                }
-                RtlSdrMessage::Gain(gain) => {
-                    if let Err(e) = iq_source.set_gain(gain) {
-                        warn!("Gain change failed: {}", e);
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        let chunk = chunk.map_err(|e| std::io::Error::other(format!("{}", e)))?;
-
-        if settle_drop_chunks > 0 {
-            settle_drop_chunks -= 1;
-            continue;
-        }
-
-        let shifted = rotate.process(&chunk);
-        let decimated = decimator.process(&shifted);
-
-        if let Some(state) = &tui_state
-            && let Ok(mut s) = state.lock()
-        {
-            s.iq_level_dbfs = iq_level_dbfs(&decimated) as f32;
-            s.audio_buf_fill = tx.len();
-        }
-        let afc_corrected = if args.afc {
-            afc.process(&decimated)
-        } else {
-            decimated
-        };
-        let phase = phase_extractor.process(&afc_corrected);
-        let filtered = lowpass_fir.process(&phase);
-        let deemphasized = deemphasis.process(&filtered);
-
-        let audio = audio_resample.process(&deemphasized);
-        let chunk_max = audio.iter().fold(0.0_f32, |a, &b| a.max(b.abs()));
-
-        if chunk_max > 0.0001 {
-            let target_gain = 0.5 / chunk_max;
-            if target_gain < agc_gain {
-                agc_gain = agc_gain * AGC_ATTACK + target_gain * (1.0 - AGC_ATTACK);
-            } else {
-                agc_gain = agc_gain * AGC_RELEASE + target_gain * (1.0 - AGC_RELEASE);
-            }
-            agc_gain = agc_gain.clamp(0.01, 2.0);
-        }
-
-        let processed: Vec<f32> = audio
-            .iter()
-            .map(|&s| {
-                let scaled = s * agc_gain;
-                if scaled > 1.0 {
-                    1.0 - (-10.0 * (scaled - 1.0)).exp()
-                } else if scaled < -1.0 {
-                    -1.0 + (-10.0 * (-scaled - 1.0)).exp()
-                } else {
-                    scaled
-                }
-            })
-            .collect();
-
-        if !args.no_audio {
-            // Only do adaptive resampling for live sources (not files)
-            if !is_file_source {
-                audio_resample.adjust_ratio(tx.len() as f64 / (AUDIO_RATE * 2) as f64);
-            }
-
-            // For file sources, use blocking send to let audio buffer control pacing
-            // For live sources, use non-blocking to avoid dropping samples from hardware
-            if is_file_source {
-                // Blocking send - wait for buffer space (natural pacing)
-                for sample in processed {
-                    if tx.send(sample).is_err() {
-                        break;
-                    }
-                }
-            } else {
-                // Non-blocking for live sources
-                if tx.len() > (AUDIO_RATE * 2) * 9 / 10 {
-                    println!(
-                        "\n[DROP] Buffer >90% full, dropping {} samples",
-                        processed.len()
-                    );
-                    continue;
-                }
-
-                for sample in processed {
-                    if tx.try_send(sample).is_err() {
-                        println!("\n[WARNING] Audio buffer full");
-                        break;
-                    }
-                }
-            }
-        }
-    }
-
-    Ok(())
-}
-
-#[allow(clippy::too_many_arguments)]
-async fn run_stereo(
-    iq_source: &mut IqAsyncSource,
-    args: &Args,
-    rotate: &mut Rotate,
-    phase_extractor: &mut PhaseExtractor,
-    decimator: &mut Decimator,
-    afc: &mut SquareFreqOffsetCorrection,
-    _lowpass_fir: &LowPassFir,
-    mpx_sample_rate: f32,
-    tx: channel::Sender<f32>,
-    tui_state: Option<Arc<Mutex<TuiState>>>,
-    tui_mode: bool,
     stereo_enabled: Arc<AtomicBool>,
     adjust_rx: &mut tokio::sync::mpsc::UnboundedReceiver<RtlSdrMessage>,
     current_center_hz: &mut u32,
     running: Arc<AtomicBool>,
 ) -> desperado::Result<()> {
-    let mut stereo = StereoDecoderPLL::new(mpx_sample_rate);
-    let mut deemphasis_l = DeemphasisFilter::new(mpx_sample_rate, 50e-6);
-    let mut deemphasis_r = DeemphasisFilter::new(mpx_sample_rate, 50e-6);
-
-    // RDS resampler: actual MPX rate → 171 kHz (matches redsea's preferred rate)
-    // Note: 171 kHz gives exactly 3 samples per RDS symbol (171000 / 57000 = 3)
-    let rds_target_rate = 171_000.0_f32;
-    let mut rds_resampler = RdsResamplerCustom::new(mpx_sample_rate, rds_target_rate);
-    // Always decode RDS in JSON mode. In TUI, printing is disabled and values are
-    // consumed by the dashboard. Outside TUI, JSON lines are emitted via tracing logs.
-    let mut rds = RdsDecoder::new(rds_target_rate, args.verbose >= 2);
-    if tui_mode {
-        rds.set_print_json_output(false);
-    }
-
-    let mut audio_resample =
-        AudioAdaptiveResampler::new(AUDIO_RATE as f64 / mpx_sample_rate as f64, 5, 2, !tui_mode);
-    let mut settle_drop_chunks = 0usize;
-
     let is_file_source = is_file_like_source(&args.source);
-
-    // Raw output mode: write MPX samples to stdout for piping to redsea
-    let raw_out = args.raw_out;
-    let mut stdout = std::io::stdout().lock();
-
-    // Optional resampler for raw output (actual_mpx_rate -> target rate)
-    let mpx_rate_u32 = mpx_sample_rate as u32;
-    let mut raw_resampler: Option<Async<f32>> = if raw_out {
-        if let Some(target_rate) = args.resample_out {
-            if target_rate != mpx_rate_u32 {
-                let ratio = target_rate as f64 / mpx_sample_rate as f64;
-                let params = SincInterpolationParameters {
-                    sinc_len: 128,
-                    f_cutoff: Some(0.9),
-                    interpolation: SincInterpolationType::Cubic,
-                    oversampling_factor: 128,
-                    window: WindowFunction::BlackmanHarris2,
-                };
-                info!(
-                    "[RAW-OUT] Resampling from {} Hz to {} Hz",
-                    mpx_rate_u32, target_rate
-                );
-                Some(
-                    Async::<f32>::new_sinc(ratio, 1.1, &params, 1024, 1, FixedAsync::Output)
-                        .unwrap(),
-                )
-            } else {
-                None
-            }
-        } else {
-            info!(
-                "[RAW-OUT] Outputting at {} Hz (use --resample-out to change)",
-                mpx_rate_u32
-            );
-            None
-        }
-    } else {
-        None
-    };
-    let mut raw_leftover: Vec<f32> = Vec::new();
+    let mut settle_drop_chunks = 0usize;
+    let mut raw_out = args
+        .raw_out
+        .then(|| RawOut::new(fm.mpx_rate(), args.resample_out));
 
     while let Some(chunk) = next_while_running(iq_source, &running).await {
         if !running.load(Ordering::Relaxed) {
@@ -1150,40 +907,15 @@ async fn run_stereo(
                     match iq_source.tune(tuning_freq) {
                         Ok(()) => {
                             *current_center_hz = desired_center;
-                            // Reset DSP state so stereo/RDS lock is reacquired for new station.
-                            *rotate = Rotate::new(
-                                -2.0 * PI * args.offset_freq_hz() as f32
-                                    / args.sample_rate_hz() as f32,
-                            );
-                            phase_extractor.reset();
-                            decimator.reset();
-                            stereo = StereoDecoderPLL::new(mpx_sample_rate);
-                            deemphasis_l = DeemphasisFilter::new(mpx_sample_rate, 50e-6);
-                            deemphasis_r = DeemphasisFilter::new(mpx_sample_rate, 50e-6);
-                            rds_resampler =
-                                RdsResamplerCustom::new(mpx_sample_rate, rds_target_rate);
-                            rds = RdsDecoder::new(rds_target_rate, args.verbose >= 2);
-                            if tui_mode {
-                                rds.set_print_json_output(false);
-                            }
-                            audio_resample = AudioAdaptiveResampler::new(
-                                AUDIO_RATE as f64 / mpx_sample_rate as f64,
-                                5,
-                                2,
-                                !tui_mode,
-                            );
+                            // Demodulation, stereo and RDS start again.
+                            fm.set_station(tuning_freq as f64, desired_center as f64);
                             if let Some(state) = &tui_state
                                 && let Ok(mut s) = state.lock()
                             {
                                 s.center_freq_hz = desired_center;
-                                s.rds_ps.clear();
-                                s.rds_rt.clear();
-                                s.rds_pi = 0;
-                                s.rds_af_list.clear();
-                                s.rds_total_blocks = 0;
-                                s.rds_valid_blocks = 0;
-                                s.rds_groups = 0;
+                                s.show_rds(&RdsInfo::default());
                             }
+                            // Samples still in flight from the previous frequency.
                             settle_drop_chunks = 12;
                         }
                         Err(e) => {
@@ -1207,129 +939,45 @@ async fn run_stereo(
             continue;
         }
 
-        let shifted = rotate.process(&chunk);
-        let decimated = decimator.process(&shifted);
+        fm.stereo_enabled = stereo_enabled.load(Ordering::Relaxed);
+        let out = fm.process(&chunk);
         if let Some(state) = &tui_state
             && let Ok(mut s) = state.lock()
         {
-            s.iq_level_dbfs = iq_level_dbfs(&decimated) as f32;
+            s.iq_level_dbfs = out.level_dbfs;
             s.audio_buf_fill = tx.len();
+            s.mode = if fm.stereo_enabled { "stereo" } else { "mono" };
+            if let Some(rds) = &out.rds {
+                s.show_rds(rds);
+            }
         }
 
-        let afc_corrected = if args.afc {
-            afc.process(&decimated)
-        } else {
-            decimated
-        };
-        let phase = phase_extractor.process(&afc_corrected);
-
-        // Raw output mode: output MPX samples to stdout for piping to redsea
-        if raw_out {
-            use std::io::Write;
-
-            // Optionally resample
-            let samples_to_output = if let Some(ref mut resampler) = raw_resampler {
-                // Add to leftover buffer
-                raw_leftover.extend_from_slice(&phase);
-
-                let mut output = Vec::new();
-                loop {
-                    let needed = resampler.input_frames_next();
-                    if raw_leftover.len() < needed {
-                        break;
-                    }
-                    let input_chunk = InterleavedSlice::new(&raw_leftover[..needed], 1, needed)
-                        .expect("validated raw input length");
-
-                    if let Ok(resampled) = resampler.process(&input_chunk, None) {
-                        output.extend(resampled.take_data());
-                    }
-                    raw_leftover.drain(0..needed);
-                }
-                output
-            } else {
-                phase.clone()
-            };
-
-            // Convert f32 to signed 16-bit PCM and write to stdout
-            // Scale: Phase extractor outputs ~±π for FM deviation.
-            // rtl_fm seems to scale to small i16 values (most samples near 0)
-            // Scale so that full deviation maps to ~25000 (leaving headroom)
-            for sample in samples_to_output {
-                let scaled = (sample * 5000.0).clamp(-32768.0, 32767.0) as i16;
-                let bytes = scaled.to_le_bytes();
-                let _ = stdout.write_all(&bytes);
-            }
-            let _ = stdout.flush();
-
-            // In raw output mode, skip normal processing
+        if let Some(raw) = raw_out.as_mut() {
+            raw.write(&out.mpx);
             continue;
         }
 
-        // Stereo decoder needs raw phase signal (contains 19 kHz pilot and 38 kHz L-R subcarrier)
-        // The stereo decoder has its own pilot bandpass filter (18.3-19.7 kHz)
-        let (left, right, pilot_phases) = stereo.process(&phase);
-        let stereo_on = stereo_enabled.load(Ordering::Relaxed);
-        let deem_l = deemphasis_l.process(&left);
-        let deem_r = deemphasis_r.process(&right);
-
-        // RDS: Resample MPX to 171 kHz using pilot-coherent carrier mixing
-        // This uses the 19 kHz pilot phase × 3 for perfect 57 kHz carrier lock
-        let (rds_i, rds_q) = rds_resampler.process_with_pilot(&phase, &pilot_phases);
-
-        if !rds_i.is_empty() {
-            rds.process_iq(&rds_i, &rds_q);
-            if let Some(state) = &tui_state
-                && let Ok(mut s) = state.lock()
-            {
-                let (total, valid, groups, _) = rds.stats();
-                s.rds_total_blocks = total;
-                s.rds_valid_blocks = u64::from(valid);
-                s.rds_groups = u64::from(groups);
-                s.rds_ps = rds.station_name().unwrap_or_default();
-                s.rds_rt = rds.radio_text().unwrap_or_default();
-                s.rds_pi = rds.program_id();
-                s.rds_af_list = rds.alt_frequencies();
-                s.rds_ct = rds
-                    .clock_time()
-                    .map(|t| format!("{:}", t))
-                    .unwrap_or_default();
-                s.mode = if stereo_on { "stereo" } else { "mono" };
-            }
-        }
-
-        // Interleave stereo
-        let mut interleaved = Vec::with_capacity(deem_l.len() * 2);
-        if stereo_on {
-            for i in 0..deem_l.len() {
-                interleaved.push(deem_l[i]);
-                interleaved.push(deem_r[i]);
-            }
+        // Stereo from the receiver; mono keeps one of its (equal) channels.
+        let audio = if channels == 1 {
+            out.audio.iter().step_by(2).copied().collect()
         } else {
-            for i in 0..deem_l.len() {
-                let m = 0.5 * (deem_l[i] + deem_r[i]);
-                interleaved.push(m);
-                interleaved.push(m);
-            }
+            out.audio
+        };
+        if let Some(writer) = wav_writer.as_deref_mut() {
+            writer.write(&audio)?;
         }
-
-        let audio = audio_resample.process(&interleaved);
 
         if !args.no_audio {
-            // Only do adaptive resampling for live sources (not files)
-            if !is_file_source {
-                audio_resample.adjust_ratio(tx.len() as f64 / (AUDIO_RATE * 2) as f64);
-            }
-
-            // For file sources, use blocking send to let audio buffer control pacing
-            // For live sources, use non-blocking to avoid dropouts
             if is_file_source {
+                // Blocking: the audio queue paces the file.
                 for sample in audio {
                     if tx.send(sample).is_err() {
                         break;
                     }
                 }
             } else {
+                // The output rate follows the queue (the device's clock drifts).
+                fm.adjust_rate(tx.len() as f64 / (AUDIO_RATE * 2) as f64);
                 for sample in audio {
                     if tx.try_send(sample).is_err() {
                         break;
@@ -1339,25 +987,95 @@ async fn run_stereo(
         }
     }
 
-    // Print RDS summary at exit
-    {
-        let (bits_pushed, blocks_received, groups, blocks_checked) = rds.stats();
-        let bler = if blocks_checked > 0 {
-            (100.0 * (1.0 - blocks_received as f64 / blocks_checked as f64)).max(0.0)
-        } else {
-            0.0
-        };
-        tracing::info!(
-            rds_blocks_received = blocks_received,
-            rds_blocks_checked = blocks_checked,
-            rds_groups = groups,
-            rds_bits_pushed = bits_pushed,
-            rds_bler_pct = format!("{:.1}", bler),
-            "RDS decode summary"
-        );
-    }
+    let rds = fm.rds();
+    let bler = if rds.blocks_checked > 0 {
+        (100.0 * (1.0 - rds.blocks as f64 / rds.blocks_checked as f64)).max(0.0)
+    } else {
+        0.0
+    };
+    tracing::info!(
+        rds_blocks_received = rds.blocks,
+        rds_blocks_checked = rds.blocks_checked,
+        rds_groups = rds.groups,
+        rds_bler_pct = format!("{:.1}", bler),
+        "RDS decode summary"
+    );
 
     Ok(())
+}
+
+/// `--raw-out`: the multiplex to stdout as signed 16-bit PCM (for redsea),
+/// resampled if asked.
+struct RawOut {
+    resampler: Option<Async<f32>>,
+    leftover: Vec<f32>,
+}
+
+impl RawOut {
+    fn new(mpx_rate: f32, target_rate: Option<u32>) -> Self {
+        let resampler = match target_rate {
+            Some(target) if target != mpx_rate as u32 => {
+                let params = SincInterpolationParameters {
+                    sinc_len: 128,
+                    f_cutoff: Some(0.9),
+                    interpolation: SincInterpolationType::Cubic,
+                    oversampling_factor: 128,
+                    window: WindowFunction::BlackmanHarris2,
+                };
+                info!("[RAW-OUT] Resampling from {mpx_rate} Hz to {target} Hz");
+                Some(
+                    Async::<f32>::new_sinc(
+                        target as f64 / mpx_rate as f64,
+                        1.1,
+                        &params,
+                        1024,
+                        1,
+                        FixedAsync::Output,
+                    )
+                    .expect("valid resampler parameters"),
+                )
+            }
+            _ => {
+                info!("[RAW-OUT] Outputting at {mpx_rate} Hz (use --resample-out to change)");
+                None
+            }
+        };
+        Self {
+            resampler,
+            leftover: Vec::new(),
+        }
+    }
+
+    fn write(&mut self, mpx: &[f32]) {
+        let samples = match self.resampler.as_mut() {
+            Some(resampler) => {
+                self.leftover.extend_from_slice(mpx);
+                let mut output = Vec::new();
+                loop {
+                    let needed = resampler.input_frames_next();
+                    if self.leftover.len() < needed {
+                        break;
+                    }
+                    let input = InterleavedSlice::new(&self.leftover[..needed], 1, needed)
+                        .expect("validated raw input length");
+                    if let Ok(resampled) = resampler.process(&input, None) {
+                        output.extend(resampled.take_data());
+                    }
+                    self.leftover.drain(..needed);
+                }
+                output
+            }
+            None => mpx.to_vec(),
+        };
+        // The discriminator gives about ±π at full deviation: ~25000 leaves
+        // headroom.
+        let mut stdout = std::io::stdout().lock();
+        for sample in samples {
+            let scaled = (sample * 5000.0).clamp(-32768.0, 32767.0) as i16;
+            let _ = stdout.write_all(&scaled.to_le_bytes());
+        }
+        let _ = stdout.flush();
+    }
 }
 
 impl FromStr for Frequency {
@@ -1375,154 +1093,6 @@ impl FromStr for Frequency {
             let val: u32 = s.parse().map_err(|_| "Invalid Hz value")?;
             Ok(Frequency(val))
         }
-    }
-}
-
-struct AudioAdaptiveResampler {
-    resampler: Async<f32>,
-    target_fill: f64,
-    alpha: f64,
-    k_p: f64,
-    k_i: f64,
-    smoothed_error: f64,
-    integral_error: f64,
-    adjustment_interval: usize,
-    adjustment_counter: usize,
-    leftover: Vec<f32>,
-    resample_ratio: f64,
-    nominal_ratio: f64,
-    channels: usize,
-    show_status_meter: bool,
-}
-
-impl AudioAdaptiveResampler {
-    fn new(
-        initial_ratio: f64,
-        adjustment_interval: usize,
-        channels: usize,
-        show_status_meter: bool,
-    ) -> Self {
-        let params = SincInterpolationParameters {
-            sinc_len: 256,
-            f_cutoff: Some(0.95),
-            interpolation: SincInterpolationType::Cubic,
-            oversampling_factor: 160,
-            window: WindowFunction::BlackmanHarris2,
-        };
-
-        let output_frames = 1024;
-
-        let resampler = Async::<f32>::new_sinc(
-            initial_ratio,
-            2.0,
-            &params,
-            output_frames,
-            channels,
-            FixedAsync::Output,
-        )
-        .unwrap();
-
-        Self {
-            resampler,
-            target_fill: if channels == 1 { 0.3 } else { 0.4 },
-            alpha: if channels == 1 { 0.92 } else { 0.9 },
-            k_p: if channels == 1 { 0.002 } else { 0.004 },
-            k_i: if channels == 1 { 1e-4 } else { 2e-4 },
-            smoothed_error: 0.0,
-            integral_error: 0.0,
-            adjustment_interval,
-            adjustment_counter: 0,
-            leftover: Vec::new(),
-            resample_ratio: initial_ratio,
-            nominal_ratio: initial_ratio,
-            channels,
-            show_status_meter,
-        }
-    }
-
-    fn adjust_ratio(&mut self, buffer_fill: f64) {
-        self.adjustment_counter += 1;
-        if self.adjustment_counter >= self.adjustment_interval {
-            self.adjustment_counter = 0;
-
-            // error > 0 means buffer is below target (need more output → increase ratio)
-            // error < 0 means buffer is above target (need less output → decrease ratio)
-            let error = self.target_fill - buffer_fill;
-
-            // Exponential smoothing — fast enough to track, slow enough to filter noise
-            self.smoothed_error = self.alpha * self.smoothed_error + (1.0 - self.alpha) * error;
-
-            let min_ratio = self.nominal_ratio * 0.95;
-            let max_ratio = self.nominal_ratio * 1.05;
-
-            // Compute unclamped output
-            let unclamped = self.nominal_ratio
-                + self.k_p * self.smoothed_error
-                + self.k_i * self.integral_error;
-
-            // Anti-windup: only integrate when NOT saturated in the same direction.
-            // If the output would be clamped high and error is positive (pushing higher),
-            // don't accumulate. Same logic for the low side.
-            let saturated_high = unclamped > max_ratio && self.smoothed_error > 0.0;
-            let saturated_low = unclamped < min_ratio && self.smoothed_error < 0.0;
-
-            if !saturated_high && !saturated_low {
-                self.integral_error += self.smoothed_error;
-                self.integral_error = self.integral_error.clamp(-500.0, 500.0);
-            }
-
-            // Recompute with potentially updated integral
-            self.resample_ratio = self.nominal_ratio
-                + self.k_p * self.smoothed_error
-                + self.k_i * self.integral_error;
-            self.resample_ratio = self.resample_ratio.clamp(min_ratio, max_ratio);
-
-            self.resampler
-                .set_resample_ratio(self.resample_ratio, true)
-                .unwrap();
-
-            if self.channels == 1 && self.show_status_meter {
-                print!(
-                    "\rBuf: {:.1}% | Ratio: {:.6} (nom: {:.6}) | Err: {:.3} | smooth: {:.3} | integral: {:.1}      ",
-                    buffer_fill * 100.0,
-                    self.resample_ratio,
-                    self.nominal_ratio,
-                    error,
-                    self.smoothed_error,
-                    self.integral_error
-                );
-                stdout().flush().unwrap();
-            }
-        }
-    }
-
-    fn process(&mut self, input: &[f32]) -> Vec<f32> {
-        self.leftover.extend_from_slice(input);
-
-        let mut output = Vec::new();
-
-        loop {
-            let input_frames_needed = self.resampler.input_frames_next();
-            let samples_needed = input_frames_needed * self.channels;
-
-            if self.leftover.len() < samples_needed {
-                break;
-            }
-
-            let chunk: Vec<f32> = self.leftover.drain(..samples_needed).collect();
-            let input_block = InterleavedSlice::new(&chunk, self.channels, input_frames_needed)
-                .expect("validated interleaved input length");
-
-            match self.resampler.process(&input_block, None) {
-                Ok(output_block) => output.extend(output_block.take_data()),
-                Err(e) => {
-                    warn!("Resampler error: {:?}", e);
-                    break;
-                }
-            }
-        }
-
-        output
     }
 }
 
@@ -1585,6 +1155,7 @@ mod tests {
             format: None,
             raw_out: false,
             resample_out: None,
+            wav: None,
         }
     }
 
@@ -1627,7 +1198,7 @@ mod tests {
         let mut args = file_args("gqrx_20260728_225737_94500000_1024000_fc.raw");
         args.center_freq = Some(Frequency(94_700_000));
         resolve_input_args(&mut args).unwrap();
-        assert_eq!(args.offset_freq_hz(), -200_000);
+        assert_eq!(args.offset_freq_hz(), 200_000);
     }
 
     #[test]
