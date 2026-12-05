@@ -9,8 +9,14 @@ fn main() {
     let rate = meta.sample_rate_hz.expect("rate");
     let center = meta.center_freq_hz.expect("centre") as f64;
     let station: f64 = args[2].parse().expect("station Hz");
-    let source = IqSource::from_file(&args[1], center as u32, rate, 65_536, meta.format.unwrap_or(desperado::IqFormat::Cf32))
-        .expect("readable");
+    let source = IqSource::from_file(
+        &args[1],
+        center as u32,
+        rate,
+        65_536,
+        meta.format.unwrap_or(desperado::IqFormat::Cf32),
+    )
+    .expect("readable");
     let mut receiver = FmReceiver::new(rate, center, station);
     let mut audio = Vec::new();
     let mut last = None;
@@ -21,12 +27,22 @@ fn main() {
             last = out.rds;
         }
     }
-    println!("{:.1} s of audio; RDS: {:?}", audio.len() as f64 / 96_000.0, last);
+    println!(
+        "{:.1} s of audio; RDS: {:?}",
+        audio.len() as f64 / 96_000.0,
+        last
+    );
     if let Some(path) = args.get(3) {
-        let spec = hound::WavSpec { channels: 2, sample_rate: 48_000, bits_per_sample: 16, sample_format: hound::SampleFormat::Int };
+        let spec = hound::WavSpec {
+            channels: 2,
+            sample_rate: 48_000,
+            bits_per_sample: 16,
+            sample_format: hound::SampleFormat::Int,
+        };
         let mut w = hound::WavWriter::create(path, spec).unwrap();
         for s in audio {
-            w.write_sample((s.clamp(-1.0, 1.0) * 32767.0) as i16).unwrap();
+            w.write_sample((s.clamp(-1.0, 1.0) * 32767.0) as i16)
+                .unwrap();
         }
         w.finalize().unwrap();
     }

@@ -46,3 +46,4 @@ test-fixtures = []
 
 [dev-dependencies]
 hound = "3.5"
+desperado = { version = "0.5.2", path = "../desperado", features = ["spectrum"] }

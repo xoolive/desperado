@@ -70,6 +70,8 @@ pub struct FmReceiver {
     resampler: AudioResampler,
     /// Stereo; false folds to mono (weak stations).
     pub stereo_enabled: bool,
+    /// False: RDS only, no audio (a scan listening to several stations).
+    pub audio_enabled: bool,
     gain: f32,
 }
 
@@ -90,11 +92,15 @@ impl FmReceiver {
             afc: None,
             phase: PhaseExtractor::new(),
             stereo: StereoDecoderPLL::new(mpx_rate),
-            deemphasis: (DeemphasisFilter::new(mpx_rate, 50e-6), DeemphasisFilter::new(mpx_rate, 50e-6)),
+            deemphasis: (
+                DeemphasisFilter::new(mpx_rate, 50e-6),
+                DeemphasisFilter::new(mpx_rate, 50e-6),
+            ),
             rds_resampler: RdsResamplerCustom::new(mpx_rate, RDS_RATE),
             rds,
             resampler: AudioResampler::new(AUDIO_RATE as f64 / mpx_rate as f64),
             stereo_enabled: true,
+            audio_enabled: true,
             gain: 0.5,
         }
     }
@@ -164,6 +170,18 @@ impl FmReceiver {
         };
         let phase = self.phase.process(&decimated);
         let (left, right, pilot) = self.stereo.process(&phase);
+        if !self.audio_enabled {
+            let (rds_i, rds_q) = self.rds_resampler.process_with_pilot(&phase, &pilot);
+            let rds = (!rds_i.is_empty()).then(|| {
+                self.rds.process_iq(&rds_i, &rds_q);
+                self.rds()
+            });
+            return FmOutput {
+                audio: Vec::new(),
+                level_dbfs,
+                rds,
+            };
+        }
         let left = self.deemphasis.0.process(&left);
         let right = self.deemphasis.1.process(&right);
 
@@ -184,7 +202,11 @@ impl FmReceiver {
         }
         let mut audio = self.resampler.process(&interleaved);
         self.level(&mut audio);
-        FmOutput { audio, level_dbfs, rds }
+        FmOutput {
+            audio,
+            level_dbfs,
+            rds,
+        }
     }
 
     /// The command's AGC (slow release) and soft limiting.
@@ -266,7 +288,9 @@ impl AudioResampler {
                 break;
             }
             let chunk: Vec<f32> = self.leftover.drain(..frames * 2).collect();
-            let Ok(block) = InterleavedSlice::new(&chunk, 2, frames) else { break };
+            let Ok(block) = InterleavedSlice::new(&chunk, 2, frames) else {
+                break;
+            };
             match self.resampler.process(&block, None) {
                 Ok(out) => output.extend(out.take_data()),
                 Err(_) => break,
@@ -294,18 +318,30 @@ mod tests {
                 let tone = (std::f64::consts::TAU * 1000.0 * t).sin();
                 let pilot = 0.1 * (std::f64::consts::TAU * 19_000.0 * t).sin();
                 // L = tone, R = 0: L+R = tone, L−R = tone on 38 kHz.
-                let mpx = 0.45 * tone + 0.45 * tone * (std::f64::consts::TAU * 38_000.0 * t).sin() + pilot;
+                let mpx = 0.45 * tone
+                    + 0.45 * tone * (std::f64::consts::TAU * 38_000.0 * t).sin()
+                    + pilot;
                 phase += std::f64::consts::TAU * (offset + 75_000.0 * mpx) / rate as f64;
                 Complex::from_polar(0.5, phase as f32)
             })
             .collect();
         let mut receiver = FmReceiver::new(rate, 100.0e6, 100.2e6);
-        let audio: Vec<f32> = iq.chunks(16_384).flat_map(|c| receiver.process(c).audio).collect();
+        let audio: Vec<f32> = iq
+            .chunks(16_384)
+            .flat_map(|c| receiver.process(c).audio)
+            .collect();
         // About a second of stereo at 48 kHz (less the filters' delay).
         assert!(audio.len() > 2 * 40_000, "{} samples", audio.len());
         let late = &audio[audio.len() / 2..];
         let rms = |channel: usize| {
-            (late.iter().skip(channel).step_by(2).map(|x| x * x).sum::<f32>() / (late.len() / 2) as f32).sqrt()
+            (late
+                .iter()
+                .skip(channel)
+                .step_by(2)
+                .map(|x| x * x)
+                .sum::<f32>()
+                / (late.len() / 2) as f32)
+                .sqrt()
         };
         assert!(rms(0) > 0.1, "left {}", rms(0));
     }
