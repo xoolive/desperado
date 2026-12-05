@@ -22,6 +22,9 @@ use crate::{
 };
 use dabradio::DabReceiver;
 
+/// Seconds of samples still from the previous frequency after a retune.
+const RETUNE_SETTLE: f64 = 0.3;
+
 enum Command {
     Fm(Option<f64>),
     Dab(Option<f64>, Sender<Result<(), String>>),
@@ -296,6 +299,8 @@ struct Worker {
     scan: Option<crate::scan::Scan>,
     dab_scan: Option<crate::dab_scan::DabScan>,
     last_rds: Option<fmradio::RdsInfo>,
+    /// Samples still from the previous tuning, not decoded.
+    settle: usize,
 }
 
 impl Worker {
@@ -317,6 +322,7 @@ impl Worker {
             scan: None,
             dab_scan: None,
             last_rds: None,
+            settle: 0,
         })
     }
 
@@ -440,6 +446,11 @@ impl Worker {
                 self.dab_scan_step(&chunk, listener);
                 continue;
             }
+            if self.settle > 0 {
+                // Another frequency's samples: another station's RDS.
+                self.settle = self.settle.saturating_sub(chunk.len());
+                continue;
+            }
             let mut level = None;
             if let Some(fm) = self.fm.as_mut() {
                 let out = fm.process(&chunk);
@@ -451,7 +462,9 @@ impl Worker {
                     && self.last_rds.as_ref() != Some(&rds)
                 {
                     self.last_rds = Some(rds.clone());
-                    listener.on_rds(Rds::from(rds));
+                    let mut rds = Rds::from(rds);
+                    rds.station_hz = fm.station_hz();
+                    listener.on_rds(rds);
                 }
             }
             if let Some(dab) = self.dab.as_mut() {
@@ -606,6 +619,7 @@ impl Worker {
                 if result.is_ok() {
                     self.finish_recording(listener);
                     self.center_hz = center_hz;
+                    self.settle = (RETUNE_SETTLE * self.sample_rate as f64) as usize;
                     self.restart_fm();
                 }
                 let _ = reply.send(result);

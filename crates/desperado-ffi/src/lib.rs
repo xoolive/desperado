@@ -174,6 +174,8 @@ impl From<GainSetting> for desperado::Gain {
 /// RDS, as decoded so far.
 #[derive(Debug, Clone, uniffi::Record)]
 pub struct Rds {
+    /// The station it was decoded from.
+    pub station_hz: f64,
     pub station: Option<String>,
     pub radio_text: Option<String>,
     pub pi: u16,
@@ -187,6 +189,7 @@ pub struct Rds {
 impl From<fmradio::RdsInfo> for Rds {
     fn from(r: fmradio::RdsInfo) -> Self {
         Self {
+            station_hz: 0.0,
             station: r.station,
             radio_text: r.radio_text,
             pi: r.pi,
