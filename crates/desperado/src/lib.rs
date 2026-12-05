@@ -41,6 +41,7 @@ pub mod rtlsdr;
 pub mod sdr;
 #[cfg(feature = "soapy")]
 pub mod soapy;
+pub mod wav;
 pub mod wav_iq;
 
 /// Expand tilde (~) in path to home directory
@@ -1236,8 +1237,9 @@ impl IqAsyncSource {
     pub fn supported_sample_rates(&self) -> Option<Vec<u32>> {
         match self {
             #[cfg(feature = "airspy")]
-            IqAsyncSource::Airspy(source) => Some(source.supported_sample_rates().to_vec())
-                .filter(|rates| !rates.is_empty()),
+            IqAsyncSource::Airspy(source) => {
+                Some(source.supported_sample_rates().to_vec()).filter(|rates| !rates.is_empty())
+            }
             _ => None,
         }
     }

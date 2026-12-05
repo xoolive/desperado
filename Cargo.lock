@@ -1057,7 +1057,6 @@ dependencies = [
  "tempfile",
  "tokio",
  "tracing",
- "tracing-subscriber",
  "zstd",
 ]
 
@@ -1332,7 +1331,6 @@ dependencies = [
  "hound",
  "num-complex",
  "ratatui",
- "rayon",
  "rubato",
  "serde",
  "serde_json",

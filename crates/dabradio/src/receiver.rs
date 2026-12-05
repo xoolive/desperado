@@ -16,6 +16,7 @@ use crate::pad::PadData;
 use desperado::dsp::DspBlock;
 use desperado::dsp::rotate::Rotate;
 use num_complex::Complex;
+use tracing::{info, warn};
 
 /// The decoded audio's rate: stereo, interleaved.
 pub const AUDIO_RATE: u32 = 48_000;
@@ -61,6 +62,9 @@ pub struct DabOutput {
     pub slides: Vec<Slide>,
     /// Mean input power, dBFS.
     pub level_dbfs: f32,
+    /// The service's MSC logical frames as decoded (before the audio
+    /// decoder), when [`DabReceiver::keep_logical_frames`].
+    pub logical_frames: Vec<Vec<u8>>,
 }
 
 /// How well the channel is received.
@@ -77,6 +81,13 @@ pub struct DabQuality {
     pub superframes_ok: usize,
     pub fire_code_failures: usize,
     pub rs_failures: usize,
+    pub rs_corrections: usize,
+    pub au_crc_errors: usize,
+    /// DAB (MPEG Layer II): frames decoded, and those that failed.
+    pub mp2_frames: usize,
+    pub mp2_errors: usize,
+    /// MSC logical frames of the service (24 ms each).
+    pub logical_frames: u64,
 }
 
 enum AudioDecoder {
@@ -92,12 +103,19 @@ pub struct DabReceiver {
     ensemble: EnsembleInfo,
     published: Ensemble,
     wanted: Option<u32>,
+    /// A service asked for by its label, until the FIC names it.
+    wanted_label: Option<String>,
     playing: Option<u32>,
     msc: Option<MscHandler>,
     decoder: Option<AudioDecoder>,
     last_dls: Option<String>,
     sync: bool,
     frames: u64,
+    fibs: u64,
+    /// Logical frames in [`DabOutput::logical_frames`].
+    pub keep_logical_frames: bool,
+    /// An MPEG Layer II format the 48 kHz output cannot take, reported once.
+    mp2_unsupported: bool,
     fic_quality: f32,
     audio_quality: Option<f32>,
     /// Audio frames (expected, decoded) at the last quality update.
@@ -133,12 +151,16 @@ impl DabReceiver {
             ensemble: EnsembleInfo::new(),
             published: Ensemble::default(),
             wanted: None,
+            wanted_label: None,
             playing: None,
             msc: None,
             decoder: None,
             last_dls: None,
             sync: false,
             frames: 0,
+            fibs: 0,
+            keep_logical_frames: false,
+            mp2_unsupported: false,
             fic_quality: 0.0,
             audio_quality: None,
             audio_seen: (0.0, 0.0),
@@ -149,6 +171,7 @@ impl DabReceiver {
     /// The service to play (its SId), applied as soon as the FIC describes
     /// its subchannel. None stops the audio.
     pub fn select_service(&mut self, sid: Option<u32>) {
+        self.wanted_label = None;
         if sid != self.wanted {
             self.wanted = sid;
             self.playing = None;
@@ -158,7 +181,31 @@ impl DabReceiver {
             self.audio_quality = None;
             self.audio_seen = (0.0, 0.0);
             self.logical_frames = 0;
+            self.mp2_unsupported = false;
         }
+    }
+
+    /// OFDM frames (96 ms) and FIBs decoded so far.
+    pub fn frames(&self) -> u64 {
+        self.frames
+    }
+
+    pub fn fibs(&self) -> u64 {
+        self.fibs
+    }
+
+    /// The FIC's whole description (subchannels, protection, unlabelled
+    /// services), for listings.
+    pub fn ensemble_info(&mut self) -> &EnsembleInfo {
+        self.ensemble.resolve_services();
+        &self.ensemble
+    }
+
+    /// The service to play by its label (case-insensitive), selected in
+    /// the frame where the FIC first names it.
+    pub fn select_service_label(&mut self, label: &str) {
+        self.select_service(None);
+        self.wanted_label = Some(label.trim().to_lowercase());
     }
 
     pub fn channel_hz(&self) -> f64 {
@@ -182,14 +229,24 @@ impl DabReceiver {
         let mut quality = DabQuality {
             fic: self.fic_quality.clamp(0.0, 1.0),
             audio: self.audio_quality,
+            logical_frames: self.logical_frames,
             ..Default::default()
         };
-        if let Some(AudioDecoder::DabPlus(decoder)) = &self.decoder {
-            let sf = &decoder.superframe;
-            quality.superframes = sf.superframes_attempted;
-            quality.superframes_ok = sf.superframes_decoded;
-            quality.fire_code_failures = sf.fire_code_failures;
-            quality.rs_failures = sf.rs_errors;
+        match &self.decoder {
+            Some(AudioDecoder::DabPlus(decoder)) => {
+                let sf = &decoder.superframe;
+                quality.superframes = sf.superframes_attempted;
+                quality.superframes_ok = sf.superframes_decoded;
+                quality.fire_code_failures = sf.fire_code_failures;
+                quality.rs_failures = sf.rs_errors;
+                quality.rs_corrections = sf.rs_corrections;
+                quality.au_crc_errors = sf.au_crc_errors;
+            }
+            Some(AudioDecoder::Mp2(decoder)) => {
+                quality.mp2_frames = decoder.frames_decoded;
+                quality.mp2_errors = decoder.decode_errors;
+            }
+            None => {}
         }
         quality
     }
@@ -232,11 +289,20 @@ impl DabReceiver {
             self.ofdm.set_fic_decode_ratio(ratio);
             self.sync = !fibs.is_empty();
             self.fic_quality += 0.1 * (fibs.len() as f32 / 12.0 - self.fic_quality);
+            self.fibs += fibs.len() as u64;
             for fib in &fibs {
                 self.ensemble.parse_fib(fib);
             }
             if !fibs.is_empty() && (self.frames < 20 || self.frames.is_multiple_of(10)) {
                 out.ensemble_changed |= self.publish();
+            }
+            if let Some(label) = &self.wanted_label
+                && let Some(service) = self.ensemble.services.values().find(|s| {
+                    s.label.as_deref().map(|l| l.trim().to_lowercase()).as_ref() == Some(label)
+                })
+            {
+                self.wanted = Some(service.service_id);
+                self.wanted_label = None;
             }
             if self.msc.is_none() && self.wanted.is_some() && self.ensemble.has_services() {
                 self.start_service();
@@ -250,6 +316,9 @@ impl DabReceiver {
                     continue;
                 };
                 self.logical_frames += 1;
+                if self.keep_logical_frames {
+                    out.logical_frames.push(logical.clone());
+                }
                 match self.decoder.as_mut() {
                     Some(AudioDecoder::DabPlus(decoder)) => {
                         let decoded = decoder.feed_frame_with_metadata(&logical);
@@ -272,8 +341,18 @@ impl DabReceiver {
                         }
                     }
                     Some(AudioDecoder::Mp2(decoder)) => {
-                        if let Some(pcm) = decoder.feed_frame(&logical).into_stereo_48k() {
-                            out.audio.extend_from_slice(&pcm);
+                        let decoded = decoder.feed_frame(&logical);
+                        let (rate, channels) = (decoded.sample_rate, decoded.channels);
+                        match decoded.into_stereo_48k() {
+                            Some(pcm) => out.audio.extend_from_slice(&pcm),
+                            None if !self.mp2_unsupported => {
+                                self.mp2_unsupported = true;
+                                warn!(
+                                    sample_rate = rate,
+                                    channels, "DAB (MPEG Layer II) format not supported at 48 kHz"
+                                );
+                            }
+                            None => {}
                         }
                     }
                     None => {}
@@ -328,11 +407,34 @@ impl DabReceiver {
                 AudioDecoder::DabPlus(Box::new(DabPlusDecoder::new(subch.bitrate)))
             }
             Some(AudioCoding::MpegLayer2) => AudioDecoder::Mp2(Mp2Decoder::new()),
-            _ => return,
+            Some(coding @ AudioCoding::Other(_)) => {
+                warn!(?coding, "Unsupported DAB audio component type");
+                self.wanted = None;
+                return;
+            }
+            None => return,
         };
         let Some(msc) = MscHandler::new(subch) else {
+            warn!(subchannel_id = subch.id, "Failed to initialize MSC handler");
+            self.wanted = None;
             return;
         };
+        info!(
+            label = %service.label.as_deref().unwrap_or("(label pending)").trim(),
+            service_id = format_args!("0x{:04X}", sid),
+            subchannel_id = subch.id,
+            subchannel_size_cu = subch.sub_size,
+            uep_table_index = ?subch.uep_table_index,
+            bitrate_kbps = subch.bitrate,
+            protection = %if subch.is_eep {
+                let opt = if subch.eep_option == 0 { "A" } else { "B" };
+                format!("EEP {}-{}", subch.protection_level + 1, opt)
+            } else {
+                format!("UEP {}", subch.protection_level)
+            },
+            coding = ?service.audio_coding,
+            "Decoding service"
+        );
         self.msc = Some(msc);
         self.decoder = Some(decoder);
         self.playing = Some(sid);

@@ -37,8 +37,9 @@ pub struct RdsInfo {
     pub clock: Option<String>,
     /// Alternative frequencies, Hz.
     pub alternative_frequencies: Vec<u32>,
-    /// Blocks received, groups decoded.
+    /// Blocks received (valid), blocks checked, groups decoded.
     pub blocks: u32,
+    pub blocks_checked: u32,
     pub groups: u32,
 }
 
@@ -51,6 +52,9 @@ pub struct FmOutput {
     pub level_dbfs: f32,
     /// RDS, when a block came in this chunk.
     pub rds: Option<RdsInfo>,
+    /// The multiplex as demodulated (at [`FmReceiver::mpx_rate`]), when
+    /// [`FmReceiver::mpx_enabled`]: for an external RDS decoder.
+    pub mpx: Vec<f32>,
 }
 
 /// An FM receiver for one station within the captured band.
@@ -72,6 +76,9 @@ pub struct FmReceiver {
     pub stereo_enabled: bool,
     /// False: RDS only, no audio (a scan listening to several stations).
     pub audio_enabled: bool,
+    /// The demodulated multiplex in [`FmOutput::mpx`].
+    pub mpx_enabled: bool,
+    rds_log: bool,
     gain: f32,
 }
 
@@ -101,6 +108,8 @@ impl FmReceiver {
             resampler: AudioResampler::new(AUDIO_RATE as f64 / mpx_rate as f64),
             stereo_enabled: true,
             audio_enabled: true,
+            mpx_enabled: false,
+            rds_log: false,
             gain: 0.5,
         }
     }
@@ -130,11 +139,20 @@ impl FmReceiver {
 
     /// Another station: everything starts again (demodulation, stereo, RDS).
     pub fn set_station(&mut self, center_hz: f64, station_hz: f64) {
-        let stereo = self.stereo_enabled;
-        let afc = self.afc.is_some();
+        let (stereo, audio, mpx) = (self.stereo_enabled, self.audio_enabled, self.mpx_enabled);
+        let (afc, rds_log) = (self.afc.is_some(), self.rds_log);
         *self = Self::new(self.sample_rate, center_hz, station_hz);
         self.stereo_enabled = stereo;
+        self.audio_enabled = audio;
+        self.mpx_enabled = mpx;
         self.set_afc(afc);
+        self.set_rds_log(rds_log);
+    }
+
+    /// Each RDS group logged as JSON (`tracing`, target `fmradio::rds_json`).
+    pub fn set_rds_log(&mut self, enabled: bool) {
+        self.rds_log = enabled;
+        self.rds.set_print_json_output(enabled);
     }
 
     /// Live sources: nudges the output rate towards a playback buffer
@@ -144,7 +162,7 @@ impl FmReceiver {
     }
 
     pub fn rds(&self) -> RdsInfo {
-        let (_, blocks, groups, _) = self.rds.stats();
+        let (_, blocks, groups, blocks_checked) = self.rds.stats();
         RdsInfo {
             station: self.rds.station_name().filter(|s| !s.trim().is_empty()),
             radio_text: self.rds.radio_text().filter(|s| !s.trim().is_empty()),
@@ -153,6 +171,7 @@ impl FmReceiver {
             clock: self.rds.clock_time().map(|t| format!("{t}")),
             alternative_frequencies: self.rds.alt_frequencies(),
             blocks,
+            blocks_checked,
             groups,
         }
     }
@@ -170,26 +189,24 @@ impl FmReceiver {
         };
         let phase = self.phase.process(&decimated);
         let (left, right, pilot) = self.stereo.process(&phase);
+        let (rds_i, rds_q) = self.rds_resampler.process_with_pilot(&phase, &pilot);
+        let rds = (!rds_i.is_empty()).then(|| {
+            self.rds.process_iq(&rds_i, &rds_q);
+            // Not logged: kept by the decoder until taken.
+            drop(self.rds.take_json_outputs());
+            self.rds()
+        });
+        let mpx = if self.mpx_enabled { phase } else { Vec::new() };
         if !self.audio_enabled {
-            let (rds_i, rds_q) = self.rds_resampler.process_with_pilot(&phase, &pilot);
-            let rds = (!rds_i.is_empty()).then(|| {
-                self.rds.process_iq(&rds_i, &rds_q);
-                self.rds()
-            });
             return FmOutput {
-                audio: Vec::new(),
                 level_dbfs,
                 rds,
+                mpx,
+                ..Default::default()
             };
         }
         let left = self.deemphasis.0.process(&left);
         let right = self.deemphasis.1.process(&right);
-
-        let (rds_i, rds_q) = self.rds_resampler.process_with_pilot(&phase, &pilot);
-        let rds = (!rds_i.is_empty()).then(|| {
-            self.rds.process_iq(&rds_i, &rds_q);
-            self.rds()
-        });
 
         let mut interleaved = Vec::with_capacity(left.len() * 2);
         for (l, r) in left.iter().zip(&right) {
@@ -206,6 +223,7 @@ impl FmReceiver {
             audio,
             level_dbfs,
             rds,
+            mpx,
         }
     }
 

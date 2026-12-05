@@ -813,6 +813,12 @@ impl DabPlusDecoder {
     }
 }
 
+impl Default for AacDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Tests
 // ---------------------------------------------------------------------------
@@ -964,11 +970,5 @@ mod tests {
         // Corrupt one byte → should fail
         sf[5] ^= 0xFF;
         assert!(!fire_code_check(&sf));
-    }
-}
-
-impl Default for AacDecoder {
-    fn default() -> Self {
-        Self::new()
     }
 }

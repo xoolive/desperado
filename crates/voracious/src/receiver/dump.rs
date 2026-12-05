@@ -15,6 +15,7 @@ use std::fs::File;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 
+use desperado::wav::{WavFormat, WavWriter};
 use num_complex::Complex;
 
 use crate::decoders::VorRadial;
@@ -105,7 +106,7 @@ impl IqDump {
 /// highpass removing it (0.5 s) would advance the variable 30 Hz by 0.6°,
 /// and every radial read back with it.
 pub struct WavDump {
-    writer: hound::WavWriter<BufWriter<File>>,
+    writer: WavWriter,
     pub path: PathBuf,
 }
 
@@ -117,28 +118,19 @@ impl WavDump {
         audio_rate: f64,
     ) -> io::Result<Self> {
         let path = wav_path(directory, start_unix, frequency_hz);
-        let spec = hound::WavSpec {
-            channels: 1,
-            // 1.8 MS/s / 38 = 47368.4 Hz: 9 ppm off, 30 Hz becomes 30.0003 Hz.
-            sample_rate: audio_rate.round() as u32,
-            bits_per_sample: 32,
-            sample_format: hound::SampleFormat::Float,
-        };
-        let writer = hound::WavWriter::create(&path, spec).map_err(io::Error::other)?;
+        // 1.8 MS/s / 38 = 47368.4 Hz: 9 ppm off, 30 Hz becomes 30.0003 Hz.
+        let rate = audio_rate.round() as u32;
+        let writer = WavWriter::create(&path, rate, 1, WavFormat::Float32)?;
         Ok(Self { writer, path })
     }
 
     pub fn write(&mut self, audio: &[f64]) -> io::Result<()> {
-        for &x in audio {
-            self.writer
-                .write_sample(x as f32)
-                .map_err(io::Error::other)?;
-        }
-        Ok(())
+        let audio: Vec<f32> = audio.iter().map(|&x| x as f32).collect();
+        self.writer.write(&audio)
     }
 
     pub fn finish(self) -> io::Result<()> {
-        self.writer.finalize().map_err(io::Error::other)
+        self.writer.finish()
     }
 }
 

@@ -44,7 +44,8 @@ impl WavIqReader {
 
     /// Jumps to an I/Q sample.
     pub fn seek(&mut self, sample: u64) -> error::Result<()> {
-        let frame = u32::try_from(sample).map_err(|_| error::Error::format("beyond the WAV file"))?;
+        let frame =
+            u32::try_from(sample).map_err(|_| error::Error::format("beyond the WAV file"))?;
         self.reader.seek(frame)?;
         Ok(())
     }

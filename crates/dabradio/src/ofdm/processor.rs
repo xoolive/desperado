@@ -1166,6 +1166,12 @@ impl OfdmProcessor {
     }
 }
 
+impl Default for OfdmProcessor {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1286,11 +1292,5 @@ mod tests {
                 "freq offset test (should be low for 3-carrier offset)"
             );
         }
-    }
-}
-
-impl Default for OfdmProcessor {
-    fn default() -> Self {
-        Self::new()
     }
 }

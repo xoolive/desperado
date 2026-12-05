@@ -34,23 +34,20 @@
 //! | `charsets` | EBU Latin → UTF-8 conversion for service labels |
 //!
 
-use dabradio::{audio, constants, dab_resampler, fic, msc, ofdm, pad};
+use dabradio::{DabReceiver, Ensemble, constants, fic};
 
 use clap::Parser;
 use crossbeam_channel as channel;
 use crossterm::event::{self, Event, KeyCode, KeyEventKind};
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
-use dab_resampler::DabResampler;
 use desperado::DeviceConfig;
 use desperado::Gain;
 use desperado::IqAsyncSource;
-use desperado::dsp::DspBlock;
-use desperado::dsp::rotate::Rotate;
 use desperado::sdr::{gain_steps_for_source, is_device_uri};
+use desperado::wav::{WavFormat, WavWriter};
 use desperado::{IqFormat, IqSource};
 use futures::StreamExt;
 use num_complex::Complex;
-use pad::PadData;
 use ratatui::{
     Terminal, TerminalOptions, Viewport,
     backend::CrosstermBackend,
@@ -60,9 +57,8 @@ use ratatui::{
     widgets::{Block, Borders, Paragraph},
 };
 use std::collections::hash_map::DefaultHasher;
-use std::fs::File;
 use std::hash::{Hash, Hasher};
-use std::io::{IsTerminal, Seek, SeekFrom, Write};
+use std::io::{IsTerminal, Write};
 use std::path::Path;
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -626,65 +622,6 @@ fn one_line(input: &str, max_len: usize) -> String {
     s
 }
 
-struct WavWriter {
-    file: File,
-    data_bytes: u32,
-}
-
-impl WavWriter {
-    fn create(path: &str, sample_rate: u32, channels: u16) -> std::io::Result<Self> {
-        let mut file = File::create(path)?;
-        file.write_all(&[0u8; 44])?;
-        let mut writer = Self {
-            file,
-            data_bytes: 0,
-        };
-        writer.write_header(sample_rate, channels)?;
-        Ok(writer)
-    }
-
-    fn write_samples_f32(&mut self, pcm: &[f32]) -> std::io::Result<()> {
-        for &s in pcm {
-            let clamped = s.clamp(-1.0, 1.0);
-            let q = (clamped * i16::MAX as f32) as i16;
-            self.file.write_all(&q.to_le_bytes())?;
-        }
-        self.data_bytes = self
-            .data_bytes
-            .saturating_add((pcm.len() * std::mem::size_of::<i16>()) as u32);
-        Ok(())
-    }
-
-    fn finalize(&mut self, sample_rate: u32, channels: u16) -> std::io::Result<()> {
-        self.write_header(sample_rate, channels)
-    }
-
-    fn write_header(&mut self, sample_rate: u32, channels: u16) -> std::io::Result<()> {
-        let bits_per_sample: u16 = 16;
-        let bytes_per_sample = (bits_per_sample / 8) as u32;
-        let byte_rate = sample_rate * channels as u32 * bytes_per_sample;
-        let block_align = channels * (bits_per_sample / 8);
-        let riff_size = 36u32.saturating_add(self.data_bytes);
-
-        self.file.seek(SeekFrom::Start(0))?;
-        self.file.write_all(b"RIFF")?;
-        self.file.write_all(&riff_size.to_le_bytes())?;
-        self.file.write_all(b"WAVE")?;
-        self.file.write_all(b"fmt ")?;
-        self.file.write_all(&16u32.to_le_bytes())?;
-        self.file.write_all(&1u16.to_le_bytes())?;
-        self.file.write_all(&channels.to_le_bytes())?;
-        self.file.write_all(&sample_rate.to_le_bytes())?;
-        self.file.write_all(&byte_rate.to_le_bytes())?;
-        self.file.write_all(&block_align.to_le_bytes())?;
-        self.file.write_all(&bits_per_sample.to_le_bytes())?;
-        self.file.write_all(b"data")?;
-        self.file.write_all(&self.data_bytes.to_le_bytes())?;
-        self.file.seek(SeekFrom::End(0))?;
-        Ok(())
-    }
-}
-
 #[derive(Parser)]
 #[command(name = "dabradio", about = "DAB/DAB+ digital radio decoder")]
 struct Cli {
@@ -947,30 +884,31 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         0usize
     };
 
-    let mut iq_resampler = if input_sample_rate != constants::SAMPLE_RATE {
+    // The channel's chain (DC removal and shift off-centre, resampling to
+    // 2.048 MS/s, OFDM, FIC, MSC, audio decoders).
+    let mut dab = DabReceiver::new(input_sample_rate, input_center as f64, center_freq as f64)
+        .map_err(std::io::Error::other)?;
+    if input_sample_rate != constants::SAMPLE_RATE {
         info!(
             input_rate = input_sample_rate,
             output_rate = constants::SAMPLE_RATE,
             "Enabling DAB-optimized I/Q resampler"
         );
-        Some(DabResampler::new(input_sample_rate).map_err(std::io::Error::other)?)
-    } else {
-        None
-    };
-
-    let mut ofdm_processor = ofdm::processor::OfdmProcessor::new();
-    let mut ensemble = fic::fib::EnsembleInfo::new();
-    let mut frame_count = 0usize;
-    let mut fib_count = 0usize;
-
-    // MSC decoding state (initialized once we know the service -> subchannel mapping)
-    let mut msc_handler: Option<msc::MscHandler> = None;
-    let mut dab_plus_decoder: Option<audio::DabPlusDecoder> = None;
-    let mut mp2_decoder: Option<audio::mp2::Mp2Decoder> = None;
+    }
+    if shift_hz != 0 {
+        info!(shift_hz, "Applying input frequency shift");
+    }
+    dab.keep_logical_frames = cli.output.is_some();
     let mut msc_output: Vec<Vec<u8>> = Vec::new();
     let mut decoding_service = cli.service.is_some();
     let selected_service_sid = cli.service.as_deref().and_then(parse_service_id_arg);
+    match (&cli.service, selected_service_sid) {
+        (_, Some(sid)) => dab.select_service(Some(sid)),
+        (Some(label), None) => dab.select_service_label(label),
+        _ => {}
+    }
     let mut announced_service_label = false;
+    let mut announced_playing: Option<u32> = None;
     let mut mot_image_count = 0usize;
     let mut last_mot_hash: Option<u64> = None;
     let keyboard_available = std::io::stdin().is_terminal();
@@ -1024,14 +962,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     });
 
-    let mut iq_rotator = if shift_hz != 0 {
-        let angle = -2.0f32 * std::f32::consts::PI * (shift_hz as f32) / (input_sample_rate as f32);
-        info!(shift_hz, "Applying input frequency shift");
-        Some(Rotate::new(angle))
-    } else {
-        None
-    };
-
     // Audio output setup (tinyaudio + crossbeam channel)
     // Queue is 4 seconds deep — enough to absorb decode bursts.
     // Prebuffer is small (0.25 s for live, 1 s for file) so audio starts quickly.
@@ -1040,7 +970,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // any stall while the audio queue drains to make room.
     let (tx, rx) = channel::bounded::<f32>(AUDIO_QUEUE_MAX);
     let audio_underruns = Arc::new(AtomicU64::new(0));
-    let audio_dropped = Arc::new(AtomicU64::new(0));
     let audio_primed = Arc::new(AtomicBool::new(false));
     let audio_control = AudioControl {
         switch_pending: service_switch_pending,
@@ -1055,7 +984,6 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let audio_prebuffer_samples = AUDIO_RATE * 2;
     let mut audio_last_dbg = Instant::now();
     let mut audio_last_underruns = 0u64;
-    let mut audio_last_dropped = 0u64;
     let mut first_pcm_logged = false;
     let mut audio_primed_logged = false;
 
@@ -1150,7 +1078,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let mut wav_writer = if decoding_service || tui_enabled {
         if let Some(path) = &cli.wav {
-            Some(WavWriter::create(path, AUDIO_RATE as u32, 2)?)
+            Some(WavWriter::create(
+                path,
+                AUDIO_RATE as u32,
+                2,
+                WavFormat::Pcm16,
+            )?)
         } else {
             None
         }
@@ -1176,23 +1109,22 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             tui_enabled,
             is_file_source,
             cli.service.is_some(),
-            msc_handler.is_some(),
-            frame_count,
+            dab.selected_service().is_some(),
+            dab.frames() as usize,
             has_selectable_service,
         ) {
             if let Ok(mut s) = tui_state.lock() {
                 s.status = "select a service".to_string();
             }
-            while app_running.load(Ordering::Relaxed) && msc_handler.is_none() {
-                if apply_tui_service_switch(
-                    &mut ensemble,
+            while app_running.load(Ordering::Relaxed) && dab.selected_service().is_none() {
+                if let Some(sid) = apply_tui_service_switch(
+                    dab.ensemble(),
+                    dab.selected_service().is_some(),
                     &tui_state,
-                    &mut msc_handler,
-                    &mut dab_plus_decoder,
-                    &mut mp2_decoder,
                     &audio_control,
                     &mut announced_service_label,
                 ) {
+                    dab.select_service(Some(sid));
                     decoding_service = true;
                     first_pcm_logged = false;
                     audio_primed_logged = false;
@@ -1241,526 +1173,272 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             startup_discard_samples = 0;
             samples = samples.split_off(keep_from);
         }
-        // Remove the SDR/capture DC offset from the raw (pre-rotation) samples
-        // when downconverting. The DC spike sits at the capture center; once
-        // rotated it becomes a tone at the shift frequency that can land in or
-        // near the wanted band and corrupt a weak multiplex (e.g. a neighbour
-        // only ~1 MHz from the capture center). Subtracted before rotation, it
-        // is removed regardless of the target channel. Gated on shift != 0 so
-        // existing on-channel paths (DC at the DAB null carrier) are untouched.
-        if shift_hz != 0 && !samples.is_empty() {
-            let mean = samples
+        let out = dab.process(&samples);
+
+        // Input level (smoothed)
+        if tui_enabled && !samples.is_empty()
+            && let Ok(mut s) = tui_state.try_lock()
+        {
+            s.iq_level_dbfs = s.iq_level_dbfs * 0.7 + out.level_dbfs * 0.3;
+        }
+
+        if let Ok(mut s) = tui_state.try_lock() {
+            if s.service.is_empty() {
+                s.status = if dab.fibs() > 0 {
+                    "sync + FIC OK".to_string()
+                } else {
+                    "OFDM sync only".to_string()
+                };
+            }
+            if out.ensemble_changed {
+                show_ensemble(&mut s, dab.ensemble());
+            }
+        }
+
+        // Enough to list the services: complete, or (recordings) after
+        // 50 frames even with labels missing. Live sources wait for the
+        // labels.
+        if cli.list {
+            let frames = dab.frames();
+            let info = dab.ensemble_info();
+            if info.is_complete() || (is_file_source && frames >= 50 && info.has_services()) {
+                print_services(info, cli.json);
+                return Ok(());
+            }
+        }
+
+        // The service's audio starts.
+        if dab.playing_service() != announced_playing {
+            announced_playing = dab.playing_service();
+            if let Some(sid) = announced_playing
+                && let Ok(mut s) = tui_state.try_lock()
+            {
+                let service = dab.ensemble().services.iter().find(|svc| svc.sid == sid);
+                s.status = format!(
+                    "decoding @ {} kbps",
+                    service.and_then(|svc| svc.bitrate).unwrap_or(0)
+                );
+                if s.service.is_empty() {
+                    s.service = service
+                        .map(|svc| svc.label.clone())
+                        .or_else(|| cli.service.clone())
+                        .unwrap_or_default();
+                }
+            }
+        }
+
+        if dab.playing_service().is_some()
+            && !announced_service_label
+            && let Some(sid) = selected_service_sid
+            && let Some(label) = dab
+                .ensemble()
+                .services
                 .iter()
-                .fold(Complex::new(0.0f32, 0.0f32), |acc, s| acc + *s)
-                / samples.len() as f32;
-            for s in samples.iter_mut() {
-                *s -= mean;
-            }
-        }
-        let samples = if let Some(ref mut rotator) = iq_rotator {
-            rotator.process(&samples)
-        } else {
-            samples
-        };
-        let samples = {
-            let mut samples = samples;
-            if let Some(ref mut resampler) = iq_resampler {
-                samples = resampler.process(&samples);
-                if samples.is_empty() {
-                    continue;
-                }
-            }
-            samples
-        };
-        if main_loop_iter <= 10 {
-            debug!(n = samples.len(), "ofdm processing");
-        }
-
-        // Update IQ level (mean power → dBFS, smoothed with EMA)
-        if tui_enabled && !samples.is_empty() {
-            let mean_power =
-                samples.iter().map(|s| s.norm_sqr()).sum::<f32>() / samples.len() as f32;
-            let dbfs = if mean_power > 0.0 {
-                10.0 * mean_power.log10()
-            } else {
-                -120.0
-            };
+                .find(|svc| svc.sid == sid)
+                .map(|svc| svc.label.clone())
+            && !label.is_empty()
+        {
+            info!(label = %label, "Resolved service label");
+            announced_service_label = true;
             if let Ok(mut s) = tui_state.try_lock() {
-                s.iq_level_dbfs = s.iq_level_dbfs * 0.7 + dbfs * 0.3;
+                if let Some(idx) = s
+                    .services
+                    .iter()
+                    .position(|(l, _)| l.eq_ignore_ascii_case(&label))
+                {
+                    s.selected_service_idx = idx;
+                }
+                s.service = label;
             }
         }
 
-        let frames = ofdm_processor.process(&samples);
+        // Service switch request from TUI Enter key
+        if tui_enabled
+            && !dab.ensemble().services.is_empty()
+            && let Some(sid) = apply_tui_service_switch(
+                dab.ensemble(),
+                dab.selected_service().is_some(),
+                &tui_state,
+                &audio_control,
+                &mut announced_service_label,
+            )
+        {
+            dab.select_service(Some(sid));
+            decoding_service = true;
+            first_pcm_logged = false;
+            audio_primed_logged = false;
+        }
 
-        for frame in &frames {
-            if !app_running.load(Ordering::Relaxed) {
-                break;
+        // Gain change request from TUI +/- keys
+        if tui_enabled {
+            let gain_req = tui_state
+                .try_lock()
+                .ok()
+                .and_then(|mut s| s.gain_change_request.take());
+            if let Some(db) = gain_req
+                && let Err(e) = source.set_gain(Gain::Manual(db))
+            {
+                warn!(gain = db, error = %e, "Failed to set gain");
             }
-            frame_count += 1;
+        }
 
-            // DQPSK decode all symbols
-            let soft_bits = ofdm::decoder::dqpsk_decode(&frame.symbols);
+        if let Some(text) = &out.dls {
+            info!(text = %text, "DLS");
+            if let Ok(mut s) = tui_state.try_lock() {
+                s.dls = text.clone();
+            }
+        }
 
-            // Debug: compare per-symbol soft bit statistics across the frame
-            // This helps identify if later symbols (MSC) degrade compared to earlier ones (FIC)
-            if frame_count <= 5 {
-                // Compute per-symbol mean absolute soft bit value
-                let mut sym_stats: Vec<(usize, f64)> = Vec::new();
-                for (idx, sym) in soft_bits.iter().enumerate() {
-                    let mean_abs: f64 = sym.iter().map(|&x| (x as f64).abs()).sum::<f64>()
-                        / (constants::K * 2) as f64;
-                    sym_stats.push((idx, mean_abs));
+        for slide in &out.slides {
+            mot_image_count += 1;
+            let ext = if slide.content_type.contains("png") {
+                "png"
+            } else {
+                "jpg"
+            };
+            info!(
+                bytes = slide.data.len(),
+                content_type = %slide.content_type,
+                content_name = ?slide.name,
+                "MOT"
+            );
+            if let Ok(mut s) = tui_state.try_lock() {
+                s.mot_count = mot_image_count;
+                s.mot_info = slide
+                    .name
+                    .clone()
+                    .unwrap_or_else(|| format!("{} bytes", slide.data.len()));
+                s.mot_filename = Some({
+                    let name = slide
+                        .name
+                        .clone()
+                        .unwrap_or_else(|| format!("mot_{}", mot_image_count));
+                    if name.contains('.') {
+                        name
+                    } else {
+                        format!("{}.{}", name, ext)
+                    }
+                });
+                if tui_enabled {
+                    let mut path = std::env::temp_dir();
+                    path.push(format!("dabradio_tui_mot_preview.{}", ext));
+                    if std::fs::write(&path, &slide.data).is_ok() {
+                        s.mot_preview_path = Some(path.to_string_lossy().to_string());
+                    }
                 }
+            }
+            // Save to slideshow directory if specified
+            if let Some(ref dir) = cli.slideshow {
+                let filename = format!("{}/slide_{:03}.{}", dir, mot_image_count, ext);
+                if let Err(e) = std::fs::write(&filename, &slide.data) {
+                    warn!("Failed to write {}: {}", filename, e);
+                } else {
+                    info!("Saved slideshow image: {}", filename);
+                }
+            }
 
-                // Sample 8 symbols spread across the frame: indices 0,1,2 (FIC), 10, 25, 40, 55, 70 (MSC)
-                let sample_indices = [0, 1, 2, 10, 25, 40, 55, 70];
-                let samples: Vec<String> = sample_indices
-                    .iter()
-                    .filter_map(|&i| {
-                        sym_stats
-                            .get(i)
-                            .map(|(idx, val)| format!("{}:{:.1}", idx, val))
-                    })
-                    .collect();
+            let mot_hash = hash_bytes(&slide.data);
+            if term_image_support && Some(mot_hash) != last_mot_hash {
+                match show_image_in_terminal(&slide.data, ext, cli.mot_width, cli.mot_height) {
+                    Ok(()) => {
+                        info!(
+                            bytes = slide.data.len(),
+                            content_type = %slide.content_type,
+                            "Displayed MOT image in terminal"
+                        );
+                    }
+                    Err(e) => {
+                        warn!(error = %e, "Failed to display MOT image in terminal");
+                    }
+                }
+            }
+            last_mot_hash = Some(mot_hash);
+        }
 
-                debug!(
-                    frame = frame_count,
-                    per_symbol = samples.join(" "),
-                    "Symbol quality across frame"
+        if !out.audio.is_empty() && _device.is_some() {
+            if !first_pcm_logged {
+                first_pcm_logged = true;
+                info!(target: "dabradio::audio_pipeline",
+                    prebuffer_samples = audio_prebuffer_samples,
+                    "First PCM samples from the decoder — filling prebuffer"
                 );
             }
 
-            // Extract FIC data from symbols 0..2 (first 3 data symbols after PRS)
-            if soft_bits.len() >= constants::FIC_SYMBOLS {
-                let fic_symbols: Vec<Vec<i8>> = soft_bits[..constants::FIC_SYMBOLS].to_vec();
-                let fibs = fic::handler::process_fic(&fic_symbols);
+            // Send with timeout so we can check app_running and avoid
+            // blocking forever if the audio callback stops consuming
+            // (device error, etc.). The IQ bridge chain (~1.2 s deep)
+            // absorbs any stall while the audio callback drains the queue.
+            // block_in_place lets tokio know this thread will block briefly.
+            tokio::task::block_in_place(|| {
+                enqueue_audio(
+                    &tx,
+                    &out.audio,
+                    &app_running,
+                    &audio_control.switch_pending,
+                );
+            });
 
-                // Feed FIC decode ratio back to OFDM processor for coarse freq gating.
-                // Each frame has 4 subblocks × 3 FIBs = 12 expected FIBs.
-                // Matches welle.io's ficHandler.getFicDecodeRatioPercent() feedback loop.
-                let fic_ratio = ((fibs.len() as f32 / 12.0) * 100.0).round().min(100.0) as u8;
-                ofdm_processor.set_fic_decode_ratio(fic_ratio);
+            if !audio_primed_logged && audio_primed.load(Ordering::Relaxed) {
+                audio_primed_logged = true;
+                info!(queue_fill = tx.len(), "Audio primed — playback started");
+            }
 
-                for fib in &fibs {
-                    fib_count += 1;
-                    ensemble.parse_fib(fib);
-                }
-                if frame_count <= 5 || frame_count.is_multiple_of(50) {
-                    debug!(
-                        frame = frame_count,
-                        fibs_total = fib_count,
-                        fibs_this = fibs.len(),
-                        "FIC"
+            if let Ok(mut s) = tui_state.try_lock() {
+                s.audio_q_fill = tx.len();
+            }
+            if audio_last_dbg.elapsed() >= Duration::from_secs(1) {
+                let underruns = audio_underruns.load(Ordering::Relaxed);
+                let delta_underruns = underruns.saturating_sub(audio_last_underruns);
+                let q = dab.quality();
+                let sf_ok_pct = q
+                    .superframes_ok
+                    .saturating_mul(100)
+                    .checked_div(q.superframes)
+                    .unwrap_or(0);
+                debug!(target: "dabradio::audio_pipeline",
+                    queue_fill = tx.len(),
+                    queue_capacity = tx.capacity().unwrap_or(0),
+                    primed = audio_primed.load(Ordering::Relaxed),
+                    underruns_total = underruns,
+                    underruns_delta = delta_underruns,
+                    superframes_attempted = q.superframes,
+                    superframes_decoded = q.superframes_ok,
+                    superframe_success_pct = sf_ok_pct,
+                    fire_code_failures = q.fire_code_failures,
+                    rs_errors = q.rs_failures,
+                    rs_corrections = q.rs_corrections,
+                    au_crc_errors = q.au_crc_errors,
+                    "Audio pipeline status"
+                );
+                audio_last_dbg = Instant::now();
+                audio_last_underruns = underruns;
+
+                // Warn at info level if superframe success rate is poor,
+                // so it's visible without RUST_LOG=debug.
+                if q.superframes >= 5 && sf_ok_pct < 80 {
+                    tracing::info!(
+                        superframes_attempted = q.superframes,
+                        superframes_decoded = q.superframes_ok,
+                        fire_code_failures = q.fire_code_failures,
+                        rs_errors = q.rs_failures,
+                        success_pct = sf_ok_pct,
+                        "Poor superframe decode rate — \
+                         high fire_code_failures = OFDM/IQ data quality; \
+                         high rs_errors = RF/SNR"
                     );
                 }
-                if let Ok(mut s) = tui_state.try_lock() {
-                    if s.service.is_empty() {
-                        s.status = if fib_count > 0 {
-                            "sync + FIC OK".to_string()
-                        } else {
-                            "OFDM sync only".to_string()
-                        };
-                    }
-                    // Ensemble name
-                    if s.ensemble_name.is_empty()
-                        && let Some(name) = &ensemble.ensemble_label
-                    {
-                        s.ensemble_name = name.clone();
-                    }
-                    // Services list: rebuild when the labeled-service count changes.
-                    // Compare against labeled services only (same filter as the list
-                    // itself) so unlabeled entries don't cause a perpetual rebuild
-                    // that would override the user's cursor position every frame.
-                    let labeled_count = ensemble
-                        .services
-                        .values()
-                        .filter(|svc| svc.label.is_some())
-                        .count();
-                    if s.services.len() != labeled_count {
-                        let mut list: Vec<(String, Option<u16>)> = ensemble
-                            .services
-                            .values()
-                            .filter_map(|svc| {
-                                let label = svc.label.clone()?;
-                                let bitrate = svc
-                                    .subchannel_id
-                                    .and_then(|sid| ensemble.subchannels.get(&sid))
-                                    .map(|sub| sub.bitrate);
-                                Some((label.trim().to_string(), bitrate))
-                            })
-                            .collect();
-                        list.sort_by(|a, b| a.0.cmp(&b.0));
-                        s.services = list;
-                        // Update cursor position to match the currently playing service
-                        // (by label, not by stale index) to handle list rebuilds
-                        if !s.service.is_empty()
-                            && let Some(idx) = s
-                                .services
-                                .iter()
-                                .position(|(l, _)| l.eq_ignore_ascii_case(&s.service))
-                        {
-                            s.selected_service_idx = idx;
-                        }
-                    }
-                }
-            }
-
-            if msc_handler.is_some()
-                && !announced_service_label
-                && let Some(sid) = selected_service_sid
-                && let Some(label) = ensemble
-                    .services
-                    .get(&sid)
-                    .and_then(|service| service.label.as_deref())
-                && !label.trim().is_empty()
-            {
-                info!(label = %label.trim(), "Resolved service label");
-                announced_service_label = true;
-                if let Ok(mut s) = tui_state.try_lock() {
-                    let trimmed = label.trim().to_string();
-                    if let Some(idx) = s
-                        .services
-                        .iter()
-                        .position(|(l, _)| l.eq_ignore_ascii_case(&trimmed))
-                    {
-                        s.selected_service_idx = idx;
-                    }
-                    s.service = trimmed;
-                }
-            }
-
-            // Check if we have enough info to list services
-            if cli.list && ensemble.is_complete() {
-                ensemble.resolve_services();
-                print_services(&ensemble, cli.json);
-                return Ok(());
-            }
-
-            // Fallback for file sources: if --list and we've processed enough frames,
-            // print what we have even if labels are still incomplete.
-            // For live SDR sources, keep waiting for full FIC so service labels can arrive.
-            if cli.list && is_file_source && frame_count >= 50 && ensemble.has_services() {
-                ensemble.resolve_services();
-                print_services(&ensemble, cli.json);
-                return Ok(());
-            }
-
-            // Try to initialize MSC handler if we have service info but no handler yet
-            if decoding_service && msc_handler.is_none() && ensemble.has_services() {
-                ensemble.resolve_services();
-                if let Some(ref service_arg) = cli.service
-                    && let Some((handler, bitrate, coding)) = try_init_msc(&ensemble, service_arg)
-                {
-                    msc_handler = Some(handler);
-                    match coding {
-                        fic::fib::AudioCoding::DabPlus => {
-                            dab_plus_decoder = Some(audio::DabPlusDecoder::new(bitrate));
-                            mp2_decoder = None;
-                        }
-                        fic::fib::AudioCoding::MpegLayer2 => {
-                            dab_plus_decoder = None;
-                            mp2_decoder = Some(audio::mp2::Mp2Decoder::new());
-                        }
-                        fic::fib::AudioCoding::Other(_) => unreachable!(),
-                    }
-                    if let Ok(mut s) = tui_state.try_lock() {
-                        s.status = format!("decoding @ {} kbps", bitrate);
-                        if s.service.is_empty() {
-                            s.service = service_arg.clone();
-                        }
-                    }
-                }
-            }
-
-            // Service switch request from TUI Enter key
-            if tui_enabled
-                && ensemble.has_services()
-                && apply_tui_service_switch(
-                    &mut ensemble,
-                    &tui_state,
-                    &mut msc_handler,
-                    &mut dab_plus_decoder,
-                    &mut mp2_decoder,
-                    &audio_control,
-                    &mut announced_service_label,
-                )
-            {
-                decoding_service = true;
-                first_pcm_logged = false;
-                audio_primed_logged = false;
-            }
-
-            // Gain change request from TUI +/- keys
-            if tui_enabled {
-                let gain_req = tui_state
-                    .try_lock()
-                    .ok()
-                    .and_then(|mut s| s.gain_change_request.take());
-                if let Some(db) = gain_req
-                    && let Err(e) = source.set_gain(Gain::Manual(db))
-                {
-                    warn!(gain = db, error = %e, "Failed to set gain");
-                }
-            }
-
-            // Feed MSC symbols to handler (symbols 3..74 are MSC, i.e. soft_bits[3..75])
-            if let Some(ref mut handler) = msc_handler {
-                let msc_start = constants::FIC_SYMBOLS; // 3
-                let msc_end = soft_bits.len().min(75); // 75 data symbols total
-                for sym in &soft_bits[msc_start..msc_end] {
-                    if let Some(decoded) = handler.feed_symbol(sym) {
-                        debug!(
-                            "MSC frame {}: {} bytes, first 8: {:02X?}",
-                            handler.frames_decoded,
-                            decoded.len(),
-                            &decoded[..decoded.len().min(8)]
-                        );
-
-                        // Feed to DAB+ decoder for audio
-                        if let Some(ref mut dab_dec) = dab_plus_decoder {
-                            let decoded_out = dab_dec.feed_frame_with_metadata(&decoded);
-
-                            // Handle PAD metadata (DLS text and MOT slideshows)
-                            for item in &decoded_out.metadata {
-                                match item {
-                                    PadData::Dls(dls) => {
-                                        info!(text = %dls.text, "DLS");
-                                        if let Ok(mut s) = tui_state.try_lock() {
-                                            s.dls = dls.text.clone();
-                                        }
-                                    }
-                                    PadData::Mot(mot) => {
-                                        mot_image_count += 1;
-                                        let ext = if mot.content_type.contains("png") {
-                                            "png"
-                                        } else {
-                                            "jpg"
-                                        };
-                                        info!(
-                                            bytes = mot.data.len(),
-                                            content_type = %mot.content_type,
-                                            content_name = ?mot.content_name,
-                                            "MOT"
-                                        );
-                                        if let Ok(mut s) = tui_state.try_lock() {
-                                            s.mot_count = mot_image_count;
-                                            s.mot_info =
-                                                mot.content_name.clone().unwrap_or_else(|| {
-                                                    format!("{} bytes", mot.data.len())
-                                                });
-                                            s.mot_filename = Some({
-                                                let name =
-                                                    mot.content_name.clone().unwrap_or_else(|| {
-                                                        format!("mot_{}", mot_image_count)
-                                                    });
-                                                if name.contains('.') {
-                                                    name
-                                                } else {
-                                                    format!("{}.{}", name, ext)
-                                                }
-                                            });
-                                            if tui_enabled {
-                                                let mut path = std::env::temp_dir();
-                                                path.push(format!(
-                                                    "dabradio_tui_mot_preview.{}",
-                                                    ext
-                                                ));
-                                                if std::fs::write(&path, &mot.data).is_ok() {
-                                                    s.mot_preview_path =
-                                                        Some(path.to_string_lossy().to_string());
-                                                }
-                                            }
-                                        }
-                                        // Save to slideshow directory if specified
-                                        if let Some(ref dir) = cli.slideshow {
-                                            let filename = format!(
-                                                "{}/slide_{:03}.{}",
-                                                dir, mot_image_count, ext
-                                            );
-                                            if let Err(e) = std::fs::write(&filename, &mot.data) {
-                                                warn!("Failed to write {}: {}", filename, e);
-                                            } else {
-                                                info!("Saved slideshow image: {}", filename);
-                                            }
-                                        }
-
-                                        let mot_hash = hash_bytes(&mot.data);
-                                        if term_image_support && Some(mot_hash) != last_mot_hash {
-                                            match show_image_in_terminal(
-                                                &mot.data,
-                                                ext,
-                                                cli.mot_width,
-                                                cli.mot_height,
-                                            ) {
-                                                Ok(()) => {
-                                                    info!(
-                                                        bytes = mot.data.len(),
-                                                        content_type = %mot.content_type,
-                                                        "Displayed MOT image in terminal"
-                                                    );
-                                                }
-                                                Err(e) => {
-                                                    warn!(error = %e, "Failed to display MOT image in terminal");
-                                                }
-                                            }
-                                        }
-                                        last_mot_hash = Some(mot_hash);
-                                    }
-                                }
-                            }
-
-                            if !decoded_out.pcm.is_empty() && _device.is_some() {
-                                if !first_pcm_logged {
-                                    first_pcm_logged = true;
-                                    info!(target: "dabradio::audio_pipeline",
-                                        prebuffer_samples = audio_prebuffer_samples,
-                                        "First PCM samples from DAB+ decoder — filling prebuffer"
-                                    );
-                                }
-
-                                // Send with timeout so we can check app_running and avoid
-                                // blocking forever if the audio callback stops consuming
-                                // (device error, etc.). The IQ bridge chain (~1.2 s deep)
-                                // absorbs any stall while the audio callback drains the queue.
-                                // block_in_place lets tokio know this thread will block briefly.
-                                tokio::task::block_in_place(|| {
-                                    enqueue_audio(
-                                        &tx,
-                                        &decoded_out.pcm,
-                                        &app_running,
-                                        &audio_control.switch_pending,
-                                    );
-                                });
-
-                                if !audio_primed_logged && audio_primed.load(Ordering::Relaxed) {
-                                    audio_primed_logged = true;
-                                    info!(queue_fill = tx.len(), "Audio primed — playback started");
-                                }
-
-                                if let Ok(mut s) = tui_state.try_lock() {
-                                    s.audio_q_fill = tx.len();
-                                }
-                                if audio_last_dbg.elapsed() >= Duration::from_secs(1) {
-                                    let underruns = audio_underruns.load(Ordering::Relaxed);
-                                    let delta_underruns =
-                                        underruns.saturating_sub(audio_last_underruns);
-                                    let dropped = audio_dropped.load(Ordering::Relaxed);
-                                    let _delta_dropped = dropped.saturating_sub(audio_last_dropped);
-                                    let sf_attempted = dab_dec.superframe.superframes_attempted;
-                                    let sf_decoded = dab_dec.superframe.superframes_decoded;
-                                    let sf_fc_fail = dab_dec.superframe.fire_code_failures;
-                                    let sf_rs_err = dab_dec.superframe.rs_errors;
-                                    let sf_ok_pct = sf_decoded
-                                        .saturating_mul(100)
-                                        .checked_div(sf_attempted)
-                                        .unwrap_or(0);
-                                    debug!(target: "dabradio::audio_pipeline",
-                                        queue_fill = tx.len(),
-                                        queue_capacity = tx.capacity().unwrap_or(0),
-                                        primed = audio_primed.load(Ordering::Relaxed),
-                                        underruns_total = underruns,
-                                        underruns_delta = delta_underruns,
-                                        superframes_attempted = sf_attempted,
-                                        superframes_decoded = sf_decoded,
-                                        superframe_success_pct = sf_ok_pct,
-                                        fire_code_failures = sf_fc_fail,
-                                        rs_errors = sf_rs_err,
-                                        rs_corrections = dab_dec.superframe.rs_corrections,
-                                        au_crc_errors = dab_dec.superframe.au_crc_errors,
-                                        "Audio pipeline status"
-                                    );
-                                    audio_last_dbg = Instant::now();
-                                    audio_last_underruns = underruns;
-                                    audio_last_dropped = dropped;
-
-                                    // Warn at info level if superframe success rate is poor,
-                                    // so it's visible without RUST_LOG=debug.
-                                    if sf_attempted >= 5 && sf_ok_pct < 80 {
-                                        tracing::info!(
-                                            superframes_attempted = sf_attempted,
-                                            superframes_decoded = sf_decoded,
-                                            fire_code_failures = sf_fc_fail,
-                                            rs_errors = sf_rs_err,
-                                            success_pct = sf_ok_pct,
-                                            "Poor superframe decode rate — \
-                                             high fire_code_failures = OFDM/IQ data quality; \
-                                             high rs_errors = RF/SNR"
-                                        );
-                                    }
-                                }
-                            }
-
-                            if let Some(writer) = wav_writer.as_mut()
-                                && !decoded_out.pcm.is_empty()
-                            {
-                                writer.write_samples_f32(&decoded_out.pcm)?;
-                            }
-                        }
-
-                        // Legacy DAB: each UEP-decoded logical frame carries
-                        // MPEG Audio Layer II bytes rather than a DAB+ superframe.
-                        if let Some(ref mut mp2_dec) = mp2_decoder {
-                            let decoded_out = mp2_dec.feed_frame(&decoded);
-                            let sample_rate = decoded_out.sample_rate;
-                            let channels = decoded_out.channels;
-                            let pcm = match decoded_out.into_stereo_48k() {
-                                Some(pcm) => pcm,
-                                None => {
-                                    warn!(
-                                        sample_rate,
-                                        channels,
-                                        "Legacy DAB PCM format is not supported by the 48 kHz output path"
-                                    );
-                                    Vec::new()
-                                }
-                            };
-
-                            if !pcm.is_empty() && _device.is_some() {
-                                if !first_pcm_logged {
-                                    first_pcm_logged = true;
-                                    info!(target: "dabradio::audio_pipeline",
-                                        prebuffer_samples = audio_prebuffer_samples,
-                                        "First PCM samples from MP2 decoder — filling prebuffer"
-                                    );
-                                }
-                                tokio::task::block_in_place(|| {
-                                    enqueue_audio(
-                                        &tx,
-                                        &pcm,
-                                        &app_running,
-                                        &audio_control.switch_pending,
-                                    );
-                                });
-                                if !audio_primed_logged && audio_primed.load(Ordering::Relaxed) {
-                                    audio_primed_logged = true;
-                                    info!(queue_fill = tx.len(), "Audio primed — playback started");
-                                }
-                                if let Ok(mut s) = tui_state.try_lock() {
-                                    s.audio_q_fill = tx.len();
-                                }
-                            }
-
-                            if let Some(writer) = wav_writer.as_mut()
-                                && !pcm.is_empty()
-                            {
-                                writer.write_samples_f32(&pcm)?;
-                            }
-                        }
-
-                        // Optionally collect raw frames for file output
-                        if cli.output.is_some() {
-                            msc_output.push(decoded);
-                        }
-                    }
-                }
-            }
-
-            if cli.max_frames > 0 && frame_count >= cli.max_frames {
-                break;
             }
         }
 
-        if cli.max_frames > 0 && frame_count >= cli.max_frames {
+        if let Some(writer) = wav_writer.as_mut()
+            && !out.audio.is_empty()
+        {
+            writer.write(&out.audio)?;
+        }
+
+        msc_output.extend(out.logical_frames);
+
+        if cli.max_frames > 0 && dab.frames() as usize >= cli.max_frames {
             break;
         }
     }
@@ -1798,43 +1476,36 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         }
     }
 
-    // Print ensemble info
-    ensemble.resolve_services();
-
     if decoding_service {
-        // Print decode summary
-        if let Some(ref dab_dec) = dab_plus_decoder {
-            let sf = &dab_dec.superframe;
+        let q = dab.quality();
+        if q.superframes > 0 {
             info!(
-                superframes = sf.superframes_decoded,
-                rs_corrections = sf.rs_corrections,
-                rs_errors = sf.rs_errors,
-                au_crc_errors = sf.au_crc_errors,
+                superframes = q.superframes_ok,
+                rs_corrections = q.rs_corrections,
+                rs_errors = q.rs_failures,
+                au_crc_errors = q.au_crc_errors,
                 "DAB+ decode summary"
             );
         }
-        if let Some(ref mp2_dec) = mp2_decoder {
+        if q.mp2_frames > 0 || q.mp2_errors > 0 {
             info!(
-                frames = mp2_dec.frames_decoded,
-                decode_errors = mp2_dec.decode_errors,
-                sync_bytes_skipped = mp2_dec.sync_bytes_skipped,
-                sample_rate = mp2_dec.sample_rate,
-                channels = mp2_dec.channels,
+                frames = q.mp2_frames,
+                decode_errors = q.mp2_errors,
                 "Legacy DAB MP2 decode summary"
             );
         }
 
-        if let Some(ref handler) = msc_handler {
+        if dab.playing_service().is_some() {
             info!(
-                logical_frames = handler.frames_decoded,
-                ofdm_frames = frame_count,
-                fibs = fib_count,
+                logical_frames = q.logical_frames,
+                ofdm_frames = dab.frames(),
+                fibs = dab.fibs(),
                 "MSC summary"
             );
         } else {
             info!(
-                ofdm_frames = frame_count,
-                fibs = fib_count,
+                ofdm_frames = dab.frames(),
+                fibs = dab.fibs(),
                 "No MSC frames decoded"
             );
             info!("MSC handler never initialized (service not found?)");
@@ -1845,51 +1516,37 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             warn!(underruns, "Audio callback underruns detected");
         }
 
-        let dropped = audio_dropped.load(Ordering::Relaxed);
-        if dropped > 0 {
-            warn!(dropped, "Dropped audio samples to avoid SDR backpressure");
-        }
-
         // Write raw frames to output file if specified
         if let Some(ref output_path) = cli.output
             && !msc_output.is_empty()
         {
-            let bytes_per_frame = msc_output[0].len();
-            let mut all_bytes = Vec::with_capacity(msc_output.len() * bytes_per_frame);
-            for frame_data in &msc_output {
-                all_bytes.extend_from_slice(frame_data);
-            }
+            let all_bytes = msc_output.concat();
             std::fs::write(output_path, &all_bytes)?;
             info!(bytes = all_bytes.len(), path = %output_path, "Wrote decoded MSC output");
         }
 
-        if let Some(writer) = wav_writer.as_mut() {
-            writer.finalize(AUDIO_RATE as u32, 2)?;
+        if let Some(writer) = wav_writer.take() {
+            writer.finish()?;
             if let Some(path) = &cli.wav {
                 info!(path = %path, "Wrote decoded WAV audio");
             }
         }
     } else {
-        // Just print service listing
-        let output = ensemble.to_output();
-
+        let (frames, fibs) = (dab.frames(), dab.fibs());
+        let info = dab.ensemble_info();
         if cli.json {
-            println!("{}", serde_json::to_string_pretty(&output)?);
+            println!("{}", serde_json::to_string_pretty(&info.to_output())?);
         } else {
-            info!(
-                frames = frame_count,
-                fibs = fib_count,
-                "Processed OFDM/FIC frames"
-            );
-            print_services(&ensemble, false);
+            info!(frames, fibs, "Processed OFDM/FIC frames");
+            print_services(info, false);
         }
 
-        if frame_count == 0 {
+        if frames == 0 {
             warn!("No OFDM frames decoded -- check input file and frequency");
-        } else if fib_count == 0 {
+        } else if fibs == 0 {
             warn!(
                 "Decoded {} OFDM frames but no valid FIBs -- sync or FEC issue",
-                frame_count
+                frames
             );
         }
     }
@@ -2174,100 +1831,76 @@ fn show_image_in_terminal(
 
 /// Try to find the requested service and initialize an MSC handler for it.
 /// Returns the handler and the service bitrate.
-fn try_init_msc(
-    ensemble: &fic::fib::EnsembleInfo,
-    service_arg: &str,
-) -> Option<(msc::MscHandler, u16, fic::fib::AudioCoding)> {
-    // Try to match by hex SId (e.g. "0xF201") or by label (case-insensitive)
-    let target_sid = parse_service_id_arg(service_arg);
-
-    let service = if let Some(sid) = target_sid {
-        ensemble.services.get(&sid)
-    } else {
-        // Match by label (case-insensitive, trimmed)
-        let arg_lower = service_arg.to_lowercase();
-        ensemble.services.values().find(|s| {
-            s.label
-                .as_ref()
-                .is_some_and(|l| l.trim().to_lowercase() == arg_lower)
-        })
-    };
-
-    let service = service?;
-    let subch_id = service.subchannel_id?;
-    let subch = ensemble.subchannels.get(&subch_id)?;
-    let bitrate = subch.bitrate;
-    let coding = service.audio_coding?;
-    if matches!(coding, fic::fib::AudioCoding::Other(_)) {
-        warn!(?coding, "Unsupported DAB audio component type");
-        return None;
+/// A service by its hex SId ("0xF201") or its label (case-insensitive).
+fn find_service(ensemble: &Ensemble, service_arg: &str) -> Option<u32> {
+    if let Some(sid) = parse_service_id_arg(service_arg) {
+        return Some(sid);
     }
+    let wanted = service_arg.trim().to_lowercase();
+    ensemble
+        .services
+        .iter()
+        .find(|s| s.label.to_lowercase() == wanted)
+        .map(|s| s.sid)
+}
 
-    info!(
-        label = %service.label.as_deref().unwrap_or("(label pending)"),
-        service_id = format_args!("0x{:04X}", service.service_id),
-        subchannel_id = subch_id,
-        subchannel_size_cu = subch.sub_size,
-        uep_table_index = ?subch.uep_table_index,
-        bitrate_kbps = bitrate,
-        protection = %if subch.is_eep {
-            let opt = if subch.eep_option == 0 { "A" } else { "B" };
-            format!("EEP {}-{}", subch.protection_level + 1, opt)
-        } else {
-            format!("UEP {}", subch.protection_level)
-        },
-        ?coding,
-        "Decoding service"
-    );
-
-    let handler = msc::MscHandler::new(subch);
-    if handler.is_none() {
-        warn!(subchannel_id = subch_id, "Failed to initialize MSC handler");
+/// The dashboard's service list: labelled services by label, the cursor
+/// kept on the service playing.
+fn show_ensemble(s: &mut TuiState, ensemble: &Ensemble) {
+    if s.ensemble_name.is_empty()
+        && let Some(name) = &ensemble.label
+    {
+        s.ensemble_name = name.clone();
     }
-    handler.map(|h| (h, bitrate, coding))
+    let mut list: Vec<(String, Option<u16>)> = ensemble
+        .services
+        .iter()
+        .map(|svc| (svc.label.clone(), svc.bitrate))
+        .collect();
+    list.sort_by(|a, b| a.0.cmp(&b.0));
+    if list != s.services {
+        s.services = list;
+        if !s.service.is_empty()
+            && let Some(idx) = s
+                .services
+                .iter()
+                .position(|(l, _)| l.eq_ignore_ascii_case(&s.service))
+        {
+            s.selected_service_idx = idx;
+        }
+    }
 }
 
 /// Consume and apply one pending TUI service selection.
+/// The service to select, when the dashboard asks for another one (the
+/// queued audio of the previous one discarded).
 fn apply_tui_service_switch(
-    ensemble: &mut fic::fib::EnsembleInfo,
+    ensemble: &Ensemble,
+    decoding: bool,
     tui_state: &Arc<Mutex<TuiState>>,
-    msc_handler: &mut Option<msc::MscHandler>,
-    dab_plus_decoder: &mut Option<audio::DabPlusDecoder>,
-    mp2_decoder: &mut Option<audio::mp2::Mp2Decoder>,
     audio_control: &AudioControl,
     announced_service_label: &mut bool,
-) -> bool {
+) -> Option<u32> {
     let switch_to = tui_state.lock().ok().and_then(|mut state| {
         let request = state.service_switch_request.take();
         if request.is_some() {
             state.service_switch_pending.store(false, Ordering::Relaxed);
         }
-        request.filter(|label| {
-            msc_handler.is_none() || !label.trim().eq_ignore_ascii_case(state.service.trim())
-        })
+        request
+            .filter(|label| !decoding || !label.trim().eq_ignore_ascii_case(state.service.trim()))
     });
-    let Some(label) = switch_to else {
-        return false;
-    };
+    let label = switch_to?;
 
-    ensemble.resolve_services();
-    let Some((new_handler, bitrate, coding)) = try_init_msc(ensemble, &label) else {
-        warn!(service = %label, "Service switch failed: subchannel not ready yet");
-        return false;
+    let Some(sid) = find_service(ensemble, &label) else {
+        warn!(service = %label, "Service switch failed: service not described yet");
+        return None;
     };
-
-    *msc_handler = Some(new_handler);
-    match coding {
-        fic::fib::AudioCoding::DabPlus => {
-            *dab_plus_decoder = Some(audio::DabPlusDecoder::new(bitrate));
-            *mp2_decoder = None;
-        }
-        fic::fib::AudioCoding::MpegLayer2 => {
-            *dab_plus_decoder = None;
-            *mp2_decoder = Some(audio::mp2::Mp2Decoder::new());
-        }
-        fic::fib::AudioCoding::Other(_) => unreachable!(),
-    }
+    let bitrate = ensemble
+        .services
+        .iter()
+        .find(|svc| svc.sid == sid)
+        .and_then(|svc| svc.bitrate)
+        .unwrap_or(0);
     // Discard old-station PCM instead of replaying/priming it after switching.
     audio_control.flush_for_switch();
     *announced_service_label = true;
@@ -2283,7 +1916,7 @@ fn apply_tui_service_switch(
         state.mot_preview_path = None;
         state.clear_mot_image = true;
     }
-    true
+    Some(sid)
 }
 
 fn print_services(ensemble: &fic::fib::EnsembleInfo, json: bool) {
@@ -2548,36 +2181,19 @@ mod tests {
     }
 
     #[test]
-    fn switching_discards_old_audio_for_both_codecs_without_restarting_same_service() {
-        for coding in [
-            fic::fib::AudioCoding::DabPlus,
-            fic::fib::AudioCoding::MpegLayer2,
-        ] {
-            let mut ensemble = fic::fib::EnsembleInfo::new();
-            ensemble.services.insert(
-                1,
-                fic::fib::ServiceInfo {
-                    service_id: 1,
-                    label: Some("New".into()),
-                    subchannel_id: Some(1),
-                    is_audio: true,
-                    audio_coding: Some(coding),
-                    ..Default::default()
-                },
-            );
-            ensemble.subchannels.insert(
-                1,
-                fic::fib::SubchannelInfo {
-                    id: 1,
-                    start_addr: 0,
-                    sub_size: 96,
-                    protection_level: 3,
-                    is_eep: false,
-                    eep_option: 0,
-                    uep_table_index: Some(35),
-                    bitrate: 128,
-                },
-            );
+    fn switching_discards_old_audio_without_restarting_same_service() {
+        for coding in ["DAB+", "DAB"] {
+            let ensemble = Ensemble {
+                id: Some(0xF000),
+                label: Some("Test".into()),
+                services: vec![dabradio::DabService {
+                    sid: 1,
+                    label: "New".into(),
+                    bitrate: Some(128),
+                    coding: Some(coding.into()),
+                    protection: None,
+                }],
+            };
             let pending = Arc::new(AtomicBool::new(true));
             let state = Arc::new(Mutex::new(TuiState {
                 service: "Old".into(),
@@ -2593,42 +2209,27 @@ mod tests {
                 primed: Arc::new(AtomicBool::new(true)),
                 rx,
             };
-            let (mut handler, mut dab, mut mp2) = (None, None, None);
             let mut announced = false;
-            assert!(apply_tui_service_switch(
-                &mut ensemble,
-                &state,
-                &mut handler,
-                &mut dab,
-                &mut mp2,
-                &control,
-                &mut announced
-            ));
+            assert_eq!(
+                apply_tui_service_switch(&ensemble, true, &state, &control, &mut announced),
+                Some(1)
+            );
             assert!(control.rx.is_empty());
             assert!(!control.primed.load(Ordering::Relaxed));
             assert!(!control.switch_pending.load(Ordering::Relaxed));
             assert_eq!(state.lock().unwrap().service, "New");
             assert!(announced);
-            assert_eq!(dab.is_some(), coding == fic::fib::AudioCoding::DabPlus);
-            assert_eq!(mp2.is_some(), coding == fic::fib::AudioCoding::MpegLayer2);
 
-            // Repeated Enter on the active station must not reset its decoder
-            // warmup or discard newly buffered audio.
-            handler.as_mut().unwrap().frames_decoded = 17;
+            // Repeated Enter on the active station must not reselect it (its
+            // decoder would restart) nor discard newly buffered audio.
             tx.send(3.0).unwrap();
             control.primed.store(true, Ordering::Relaxed);
             state.lock().unwrap().service_switch_request = Some("New".into());
             control.switch_pending.store(true, Ordering::Relaxed);
-            assert!(!apply_tui_service_switch(
-                &mut ensemble,
-                &state,
-                &mut handler,
-                &mut dab,
-                &mut mp2,
-                &control,
-                &mut announced
-            ));
-            assert_eq!(handler.as_ref().unwrap().frames_decoded, 17);
+            assert_eq!(
+                apply_tui_service_switch(&ensemble, true, &state, &control, &mut announced),
+                None
+            );
             assert!(control.primed.load(Ordering::Relaxed));
             assert_eq!(control.rx.try_recv().unwrap(), 3.0);
         }
