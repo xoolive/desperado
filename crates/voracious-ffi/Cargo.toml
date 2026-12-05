@@ -18,6 +18,7 @@ name = "voracious_ffi"
 name = "uniffi-bindgen"
 path = "src/bindgen.rs"
 required-features = ["bindgen"]
+doc = false
 
 [features]
 bindgen = ["uniffi/cli"]
