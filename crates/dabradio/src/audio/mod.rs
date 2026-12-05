@@ -966,3 +966,9 @@ mod tests {
         assert!(!fire_code_check(&sf));
     }
 }
+
+impl Default for AacDecoder {
+    fn default() -> Self {
+        Self::new()
+    }
+}

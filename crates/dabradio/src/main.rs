@@ -34,15 +34,7 @@
 //! | `charsets` | EBU Latin → UTF-8 conversion for service labels |
 //!
 
-mod audio;
-mod charsets;
-mod constants;
-mod dab_resampler;
-mod fec;
-mod fic;
-mod msc;
-mod ofdm;
-mod pad;
+use dabradio::{audio, constants, dab_resampler, fic, msc, ofdm, pad};
 
 use clap::Parser;
 use crossbeam_channel as channel;
