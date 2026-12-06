@@ -1,5 +1,33 @@
 # Changelog
 
+## [0.6.0] - 2026-12-05
+
+### Added
+
+- Radio receivers as libraries, independent of the I/Q source, UI and audio output: `fmradio::FmReceiver` (demodulation, stereo, RDS, AGC, optional audio and raw MPX, live rate adjustment) with `find_stations` on a spectrum; `dabradio::DabReceiver` (synchronisation, ensemble and services, selection by SId or label, DAB+ and DAB audio, DLS and slides, quality counters); `voracious::receiver` (`VorChannels`, `MultiVorSource`, `VorReceiver`: several VORs from one I/Q stream, controlled while running). Examples: `fm_file`, `fm_scan`, `dab_file`, `live_receiver`. ([#62])
+- `desperado::wav`: a streaming WAV writer (16-bit PCM or float), shared by fmradio, dabradio and voracious. ([#62])
+- Seek and skip in recordings, a band spectrum for waterfalls, RTL-SDR selection by serial number. ([#62])
+- `desperado-ffi` and `voracious-ffi` (not published): Swift bindings (UniFFI) for a radio session with FM and DAB playback, spectrum and station scans, and for VOR reception. ([#62])
+- voracious: several VORs at once (`-v` repeatable), `--audio`, per-VOR `--jsonl/--wav/--iq` recordings; SI navigation frequencies (`-v 116M`); capture metadata inferred from file names, including RTL-SDR, `.raw.zst` and SDRIQ with timestamps. ([#62], [#78])
+- Timestamped RTL-SDR and Airspy capture file names are recognised. ([#70])
+
+### Changed
+
+- The `fmradio` and `dabradio` binaries run on `FmReceiver` and `DabReceiver`. Output is unchanged (RDS, raw MPX, DAB lists, MSC output, slides and DLS identical on recordings; audio within one LSB), and decoding is faster: about 1.5× for FM, 3–4× for DAB. The #58/#59 queue, service-switch and shutdown behaviour is kept. ([#62])
+- FM: mono output follows the stereo path with AGC, and no longer clips. ([#62])
+- voracious: VOR channels isolated and decoded at their native rate; much faster multi-channel decimation. ([#62], [#77])
+
+### Fixed
+
+- fmradio: the RDS decoder's JSON output no longer grows without bound when not logged. ([#62])
+- dabradio: the fine frequency is re-estimated after re-acquisition; a service selected by label starts in the frame where it is found. ([#62])
+- voracious: quality metrics measured on the right signals, radial as a circular mean (no more 360° jumps), 9960 Hz SNR over the subcarrier's band, better Morse ident decoding and audible ident playback. ([#77], [#78], [#79])
+- rs-spy: USB lifecycle. ([#71])
+
+### Dependencies
+
+- Add `hound`. Update `rubato` to 5.1.0, `clap` to 4.6.10, `async-compression` to 0.4.54 and `oxideav-mp2` to 0.0.11.
+
 ## [0.5.2] - 2026-11-09
 
 ### Added
@@ -32,8 +60,15 @@
 
 This patch release does not include HD Radio, FM WAV export, or the upcoming radio-library refactor.
 
+[0.6.0]: https://github.com/xoolive/desperado/compare/v0.5.2...v0.6.0
 [0.5.2]: https://github.com/xoolive/desperado/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/xoolive/desperado/compare/v0.5.0...v0.5.1
 [#58]: https://github.com/xoolive/desperado/pull/58
 [#59]: https://github.com/xoolive/desperado/pull/59
 [#68]: https://github.com/xoolive/desperado/pull/68
+[#62]: https://github.com/xoolive/desperado/pull/62
+[#70]: https://github.com/xoolive/desperado/pull/70
+[#71]: https://github.com/xoolive/desperado/pull/71
+[#77]: https://github.com/xoolive/desperado/pull/77
+[#78]: https://github.com/xoolive/desperado/pull/78
+[#79]: https://github.com/xoolive/desperado/pull/79
