@@ -228,6 +228,11 @@ Published automatically to https://docs.rs/desperado
 - Feature branches: `feature/description` or `fix/issue-number`
 - Always create PRs for review, never push directly to master
 
+### Merging pull requests
+
+- **Squash merge only** (`gh pr merge --squash`): one commit per pull request on master, so that its history stays flat. Never a merge commit, never a rebase merge.
+- Stacked pull requests are squashed one after the other onto master, never merged into each other's branch.
+
 ### Commit guidelines
 
 **IMPORTANT:**
@@ -235,7 +240,7 @@ Published automatically to https://docs.rs/desperado
 - **Never commit without explicit user approval**
 - If the user gives you approval for one commit, do not commit again later without explicit user approval.
 - Always ask for confirmation before creating commits
-- **Never commit .md files** - Markdown files are documentation and planning artifacts. They should be updated separately as needed, not bundled with code commits.
+- **Never commit .md files** - Markdown files are documentation and planning artifacts. They should be updated separately as needed, not bundled with code commits. The exception is `agents.md`, which is committed.
 - If fixing a GitHub issue, create a dedicated branch and PR
 
 **Commit message format:**
