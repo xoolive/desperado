@@ -25,7 +25,7 @@ bindgen = ["uniffi/cli"]
 
 [dependencies]
 voracious = { path = "../voracious" }
-desperado = { version = "0.5.2", path = "../desperado", features = ["rtlsdr", "airspy"] }
+desperado = { version = "0.6.0", path = "../desperado", features = ["rtlsdr", "airspy"] }
 rs-rtl = { path = "../rs-rtl" }
 serde_json = "1.0"
 thiserror = "2.0"

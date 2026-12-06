@@ -24,7 +24,7 @@ doc = false
 bindgen = ["uniffi/cli"]
 
 [dependencies]
-desperado = { version = "0.5.2", path = "../desperado", features = ["rtlsdr", "airspy", "spectrum"] }
+desperado = { version = "0.6.0", path = "../desperado", features = ["rtlsdr", "airspy", "spectrum"] }
 fmradio = { path = "../fmradio" }
 dabradio = { path = "../dabradio", default-features = false }
 rs-rtl = { path = "../rs-rtl" }
