@@ -342,8 +342,11 @@ fn spawn_inline_tui(
                 );
                 let _ = terminal.draw(|f| {
                     let area = f.area();
+                    // One line more when the station has digital services.
+                    let height = 15 + u16::from(s.cdr.is_some());
                     let chunks =
-                        Layout::vertical([Constraint::Min(5), Constraint::Length(1)]).split(area);
+                        Layout::vertical([Constraint::Length(height), Constraint::Length(1)])
+                            .split(area);
 
                     let body = chunks[0];
                     let footer = chunks[1];
@@ -373,7 +376,7 @@ fn spawn_inline_tui(
                         None => "auto".to_string(),
                         Some(db) => format!("{:.1} dB", db),
                     };
-                    let lines = vec![
+                    let mut lines = vec![
                         Line::from(Span::styled(
                             format!(" Source: {}", src),
                             Style::default().add_modifier(Modifier::DIM),
@@ -394,7 +397,6 @@ fn spawn_inline_tui(
                         Line::from(format!(" RDS PI: {}", pi_str)),
                         Line::from(format!(" RDS Clock: {}", time)),
                         Line::from(format!(" RDS AF List: {}", af_list_str)),
-                        cdr_line(s.cdr.as_ref(), s.cdr_service),
                         Line::from(Span::styled(
                             " ─────────────────────────────",
                             Style::default().add_modifier(Modifier::DIM),
@@ -419,6 +421,10 @@ fn spawn_inline_tui(
                         )),
                         Line::from(format!(" RDS Groups: {}", s.rds_groups)),
                     ];
+                    if let Some(cdr) = &s.cdr {
+                        // Below the RDS, above the second rule.
+                        lines.insert(8, cdr_line(cdr, s.cdr_service));
+                    }
                     let p = Paragraph::new(lines).block(
                         Block::default()
                             .title(title)
@@ -427,13 +433,19 @@ fn spawn_inline_tui(
                     );
                     f.render_widget(p, stats_area);
 
-                    let controls = if can_hard_retune {
-                        "(Esc/Q) quit | (←/→) 100kHz | (↑/↓) 1MHz | (S) stereo | (C) CDR | (+/-) gain"
-                    } else {
-                        "(Esc/Q) quit | (S) stereo | (C) CDR"
-                    };
+                    let mut controls = vec!["(Esc/Q) quit"];
+                    if can_hard_retune {
+                        controls.extend(["(←/→) 100kHz", "(↑/↓) 1MHz"]);
+                    }
+                    controls.push("(S) stereo");
+                    if s.cdr.is_some() {
+                        controls.push("(C) CDR");
+                    }
+                    if can_hard_retune {
+                        controls.push("(+/-) gain");
+                    }
                     let footer_widget = Paragraph::new(Line::from(Span::styled(
-                        controls,
+                        controls.join(" | "),
                         Style::default().add_modifier(Modifier::DIM),
                     )))
                     .centered();
@@ -538,10 +550,7 @@ fn spawn_inline_tui(
 
 /// The digital services next to the station: the one chosen reversed, and why
 /// it is not heard.
-fn cdr_line(cdr: Option<&CdrReception>, chosen: Option<u16>) -> Line<'static> {
-    let Some(cdr) = cdr else {
-        return Line::from(" CDR: —");
-    };
+fn cdr_line(cdr: &CdrReception, chosen: Option<u16>) -> Line<'static> {
     let mut spans = vec![Span::raw(" CDR: ")];
     for service in std::iter::once(None).chain(cdr.services.iter().copied().map(Some)) {
         let name = service.map_or_else(|| "FM".to_string(), |id| id.to_string());
@@ -1457,9 +1466,8 @@ mod tests {
         assert_eq!(next(Some(9)), None);
         assert_eq!(next_service(None, Some(701)), None);
         let text = |line: Line| -> String { line.spans.iter().map(|s| &*s.content).collect() };
-        assert_eq!(text(cdr_line(None, None)), " CDR: —");
         assert_eq!(
-            text(cdr_line(Some(&cdr), Some(703))),
+            text(cdr_line(&cdr, Some(703))),
             " CDR:  FM  701  703   MER 14.0 dB  waiting…"
         );
     }
