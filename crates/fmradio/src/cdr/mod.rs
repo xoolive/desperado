@@ -1,4 +1,4 @@
-//! China Digital Radio (CDR, GY/T 268): from I/Q to compressed audio units.
+//! China Digital Radio (CDR, GY/T 268): from I/Q to sound.
 //!
 //! CDR puts OFDM sidebands next to an analogue FM station, as HD Radio does,
 //! with a different waveform. The chain is
@@ -18,15 +18,19 @@
 //! Programme names belong to the electronic service guide, which is detected
 //! ([`CdrInfo::guide_or_data`]) but not decoded.
 //!
-//! The units are DRA audio (GB/T 22726). They are not decoded into sound.
+//! The units are DRA audio (GB/T 22726) with its DRA+ extension: one
+//! [`DraDecoder`] per service turns them into sound.
 
+mod dra;
 mod fec;
 mod front_end;
 mod multiplex;
 mod ofdm;
 mod receiver;
+mod sbr;
 #[cfg(test)]
 mod tests;
 
+pub use dra::{DraDecoder, DraError, DraInfo};
 pub use multiplex::CdrNetwork;
 pub use receiver::{CdrConfiguration, CdrInfo, CdrReceiver, CdrUnit};

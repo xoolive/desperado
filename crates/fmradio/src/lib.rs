@@ -4,7 +4,7 @@
 //! - FM demodulation (phase extraction)
 //! - De-emphasis filtering for FM broadcast audio
 //! - RDS (Radio Data System) decoding for station name and radiotext
-//! - CDR (China Digital Radio) reception up to its compressed audio units
+//! - CDR (China Digital Radio) reception, with its DRA audio
 //! - Adaptive audio resampling for real-time streaming
 
 pub mod cdr;

@@ -42,7 +42,7 @@
 
 use crossbeam::channel;
 use desperado::wav::{WavFormat, WavWriter};
-use fmradio::cdr::{CdrReceiver, CdrUnit};
+use fmradio::cdr::{CdrReceiver, CdrUnit, DraDecoder};
 use fmradio::{FmReceiver, RdsInfo};
 use futures::StreamExt;
 use ratatui::style::{Color, Modifier, Style};
@@ -140,10 +140,14 @@ struct Args {
     #[arg(long)]
     wav: Option<std::path::PathBuf>,
 
-    /// Receive China Digital Radio (CDR) instead of FM: write the compressed
-    /// DRA audio of each service to PREFIX-<service>.dra. No sound is played.
+    /// Receive China Digital Radio (CDR) instead of FM: write the sound of
+    /// each service to PREFIX-<service>.wav, and as received (DRA) to .dra.
     #[arg(long, value_name = "PREFIX", conflicts_with_all = ["afc", "mono", "tui", "raw_out", "resample_out", "wav"])]
     cdr: Option<String>,
+
+    /// Play this CDR service (for example 701) as it is received.
+    #[arg(long, value_name = "SERVICE", requires = "cdr")]
+    cdr_play: Option<u16>,
 }
 
 impl Args {
@@ -1027,8 +1031,95 @@ async fn run(
     Ok(())
 }
 
-/// `--cdr`: the compressed audio of each service to its own file, until the
-/// end of the recording or Ctrl-C, then a summary.
+/// The files of a CDR service, `<path>.dra` and `<path>.wav`.
+struct CdrFiles {
+    path: String,
+    dra: BufWriter<File>,
+    /// Created with the first sound, which gives its rate.
+    wav: Option<WavWriter>,
+    decoder: DraDecoder,
+    last_time: Option<u32>,
+}
+
+impl CdrFiles {
+    /// Duration of a unit, in 1/22500 s.
+    const UNIT: u32 = 960;
+    /// Longest gap filled, in units (2 s).
+    const LONGEST_GAP: u32 = 47;
+
+    fn create(path: String) -> std::io::Result<Self> {
+        Ok(Self {
+            dra: BufWriter::new(File::create(format!("{path}.dra"))?),
+            path,
+            wav: None,
+            decoder: DraDecoder::new(),
+            last_time: None,
+        })
+    }
+
+    /// Writes a unit, and returns its sound (with that of the units lost since
+    /// the last one, so that the time is kept).
+    fn write(&mut self, unit: &CdrUnit) -> std::io::Result<Vec<f32>> {
+        self.dra.write_all(&unit.data)?;
+        let last = self.last_time.replace(unit.time);
+        let elapsed = last.map_or(1, |last| unit.time.wrapping_sub(last) / Self::UNIT);
+        let mut sound = Vec::new();
+        if elapsed <= Self::LONGEST_GAP {
+            for _ in 1..elapsed {
+                sound.extend(self.decoder.conceal());
+            }
+        }
+        sound.extend(self.decoder.decode(&unit.data).unwrap_or_else(|error| {
+            warn!("CDR {}: {error}", self.path);
+            self.decoder.conceal()
+        }));
+        let samples = sound.into_flattened();
+        if self.wav.is_none()
+            && let Some(rate) = self.decoder.sample_rate()
+        {
+            let path = format!("{}.wav", self.path);
+            self.wav = Some(WavWriter::create(path, rate, 2, WavFormat::Pcm16)?);
+        }
+        if let Some(wav) = &mut self.wav {
+            wav.write(&samples)?;
+        }
+        Ok(samples)
+    }
+
+    fn finish(mut self) -> std::io::Result<()> {
+        self.dra.flush()?;
+        let info = self.decoder.info();
+        println!(
+            "{}.dra, .wav: {} units, {} decoded, {} with DRA+",
+            self.path, info.units, info.cores_valid, info.extensions_valid
+        );
+        self.wav.map_or(Ok(()), WavWriter::finish)
+    }
+}
+
+/// The sound card for a CDR service, and where to send its samples.
+fn cdr_player() -> std::io::Result<(Box<dyn BaseAudioOutputDevice>, channel::Sender<f32>)> {
+    let (tx, rx) = channel::bounded::<f32>(AUDIO_RATE * 2 * 4);
+    // Units come by frames of 640 ms: start one frame late.
+    for _ in 0..AUDIO_RATE * 2 * 2 / 3 {
+        let _ = tx.try_send(0.0);
+    }
+    let config = OutputDeviceParameters {
+        channels_count: 2,
+        sample_rate: AUDIO_RATE,
+        channel_sample_count: 1024,
+    };
+    let device = run_output_device(config, move |data| {
+        for sample in data.iter_mut() {
+            *sample = rx.try_recv().unwrap_or(0.0);
+        }
+    })
+    .map_err(|e| std::io::Error::other(e.to_string()))?;
+    Ok((device, tx))
+}
+
+/// `--cdr`: the sound of each service to its own files, and one of them to
+/// the sound card, until the end of the recording or Ctrl-C, then a summary.
 async fn run_cdr(
     iq_source: &mut IqAsyncSource,
     args: &Args,
@@ -1050,6 +1141,8 @@ async fn run_cdr(
         }
     });
 
+    let player = args.cdr_play.map(|_| cdr_player()).transpose()?;
+    let live = is_device_uri(&args.source);
     let mut files = BTreeMap::new();
     let mut save = |units: Vec<CdrUnit>| -> std::io::Result<()> {
         for unit in units {
@@ -1057,16 +1150,27 @@ async fn run_cdr(
             let name = unit
                 .service_id
                 .map_or_else(|| format!("rank{}", unit.service), |id| id.to_string());
-            let (file, count) = match files.entry(name) {
+            let service = match files.entry(name) {
                 Entry::Occupied(entry) => entry.into_mut(),
                 Entry::Vacant(entry) => {
-                    let path = format!("{prefix}-{}.dra", entry.key());
-                    info!("CDR service {}: writing {path}", entry.key());
-                    entry.insert((BufWriter::new(File::create(path)?), 0u32))
+                    let path = format!("{prefix}-{}", entry.key());
+                    info!("CDR service {}: writing {path}.wav", entry.key());
+                    entry.insert(CdrFiles::create(path)?)
                 }
             };
-            file.write_all(&unit.data)?;
-            *count += 1;
+            let samples = service.write(&unit)?;
+            if let Some((_, tx)) = &player
+                && args.cdr_play == unit.service_id
+            {
+                for sample in samples {
+                    // A recording is read at the pace of the sound card.
+                    let _ = if live {
+                        tx.try_send(sample).is_ok()
+                    } else {
+                        tx.send(sample).is_ok()
+                    };
+                }
+            }
         }
         Ok(())
     };
@@ -1113,9 +1217,18 @@ async fn run_cdr(
     if info.guide_or_data {
         println!("A service guide or data is present (not decoded)");
     }
-    for (name, (mut file, count)) in files {
-        file.flush()?;
-        println!("{prefix}-{name}.dra: {count} units");
+    if let Some(service) = args.cdr_play
+        && !info.services.contains(&service)
+    {
+        println!("No service {service} to play");
+    }
+    for service in files.into_values() {
+        service.finish()?;
+    }
+    if let Some((_, tx)) = &player {
+        while !live && !tx.is_empty() && running.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
     }
     Ok(())
 }
@@ -1273,6 +1386,7 @@ mod tests {
             resample_out: None,
             wav: None,
             cdr: None,
+            cdr_play: None,
         }
     }
 
