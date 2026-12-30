@@ -23,9 +23,10 @@ pub use error::{Error, Result};
 pub use ils_loc::{
     ILS_AUDIO_RATE, ILS_MORSE_AUDIO_BPF_HIGH, ILS_MORSE_AUDIO_BPF_LOW, ILS_MORSE_AUDIO_BPF_ORDER,
     ILS_MORSE_BPF_HIGH, ILS_MORSE_BPF_LOW, ILS_MORSE_BPF_ORDER, ILS_SAMPLE_RATE_1_8M, IlsFrame,
-    IlsLocalizerDemodulator, IlsMorseCandidate, IlsMorseDebugInfo, IlsSide, compute_ddm,
+    IlsLocalizerDemodulator, IlsMorseCandidate, IlsMorseDebugInfo, IlsSide, IlsSignalQuality,
+    compute_ddm, estimate_ddm,
 };
-pub use metrics::compute_signal_quality;
+pub use metrics::{ChannelMeter, compute_ils_quality, compute_signal_quality};
 pub use morse::MorseDecodeAttempt;
 pub use vor::{
     MorseCandidate, MorseDebugInfo, SignalQualityMetrics, VOR_30HZ_LPF_CUTOFF, VOR_30HZ_LPF_ORDER,

@@ -25,11 +25,11 @@ use hound::WavReader;
 use num_complex::Complex;
 use rustfft::FftPlanner;
 
-use crate::decoders::ils_loc::{IlsFrame, compute_ddm};
+use crate::audio::AudioOutput;
+use crate::decoders::ils_loc::{IlsFrame, estimate_ddm, ident_envelope};
 use crate::decoders::{metrics, morse};
 use crate::sources::common::{
-    extract_ils_90hz_envelope, extract_ils_150hz_envelope, extract_ils_morse_envelope,
-    filter_ils_ddm_smoothing,
+    extract_ils_90hz_envelope, extract_ils_150hz_envelope, filter_ils_ddm_smoothing,
 };
 
 /// Iterator that reads a WAV audio file and emits [`IlsFrame`] measurements.
@@ -57,6 +57,7 @@ pub struct WavIlsLocalizerSource {
     pos: usize,
     current_ident: Option<String>,
     all_tokens_history: Vec<String>,
+    audio_output: Option<AudioOutput>,
 }
 
 impl WavIlsLocalizerSource {
@@ -101,8 +102,7 @@ impl WavIlsLocalizerSource {
         let carrier_env_full = filter_ils_ddm_smoothing(&carrier_env_raw);
 
         // Pre-compute the full-file 1020 Hz Morse envelope.
-        let morse_envelope = extract_ils_morse_envelope(&samples);
-        let morse_envelope = filter_ils_ddm_smoothing(&morse_envelope);
+        let morse_envelope = ident_envelope(&samples, sample_rate);
 
         Ok(Self {
             samples,
@@ -119,7 +119,13 @@ impl WavIlsLocalizerSource {
             pos: 0,
             current_ident: None,
             all_tokens_history: Vec::new(),
+            audio_output: None,
         })
+    }
+
+    /// Set audio output for morse ident playback.
+    pub fn set_audio_output(&mut self, audio: AudioOutput) {
+        self.audio_output = Some(audio);
     }
 }
 
@@ -135,11 +141,26 @@ impl Iterator for WavIlsLocalizerSource {
         // This avoids filtfilt edge artifacts from chunk-by-chunk processing.
         let end = (self.pos + self.window_samples).min(self.samples.len());
 
+        if let Some(audio) = &mut self.audio_output
+            && let Err(e) = audio.write_morse(&self.samples[self.pos..end], self.sample_rate)
+        {
+            // Do not try the same window again
+            self.pos = self.samples.len();
+            return Some(Err(e));
+        }
+
         let env_90_slice = &self.env_90_full[self.pos..end];
         let env_150_slice = &self.env_150_full[self.pos..end];
         let carrier_slice = &self.carrier_env_full[self.pos..end];
 
-        let ddm_result = compute_ddm(env_90_slice, env_150_slice, carrier_slice);
+        let ddm_result = estimate_ddm(env_90_slice, env_150_slice, carrier_slice);
+        let quality = metrics::compute_ils_quality(
+            &self.samples[self.pos..end],
+            env_90_slice,
+            env_150_slice,
+            self.sample_rate,
+            None,
+        );
         let (ddm, mod_90_pct, mod_150_pct, signal_strength) = match ddm_result {
             Ok(result) => (
                 result.ddm,
@@ -158,7 +179,7 @@ impl Iterator for WavIlsLocalizerSource {
             let morse_slice = &self.morse_envelope[morse_start..morse_end];
 
             let (ident_single, tokens, attempts) =
-                morse::decode_morse_ident(morse_slice, self.sample_rate);
+                morse::decode_ils_ident(morse_slice, self.sample_rate);
             self.all_tokens_history.extend(tokens);
 
             // Use the decoded ident if available
@@ -202,7 +223,7 @@ impl Iterator for WavIlsLocalizerSource {
         let elapsed = end as f64 / self.sample_rate;
         let timestamp = self.timestamp_base + elapsed;
 
-        let frame = IlsFrame::new(
+        let mut frame = IlsFrame::new(
             metrics::round_decimals(timestamp, 5),
             self.ils_frequency,
             metrics::round_decimals(ddm, 4),
@@ -211,7 +232,9 @@ impl Iterator for WavIlsLocalizerSource {
             metrics::round_decimals(signal_strength, 4),
             self.current_ident.clone(),
         )
+        .with_quality(quality)
         .with_morse_debug(morse_debug);
+        frame.ddm_estimated = true;
 
         self.pos = end;
 

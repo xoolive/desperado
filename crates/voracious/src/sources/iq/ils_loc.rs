@@ -48,6 +48,8 @@ pub struct IlsLocalizerSource {
     ils_frequency: f64,
     center_frequency: f64,
     sample_count: usize,
+    window_iq_count: usize,
+    window_clip_count: usize,
     /// Samples per 1-second DDM window at audio rate.
     window_samples: usize,
     /// Samples in the Morse decode accumulator (15 seconds).
@@ -120,6 +122,8 @@ impl IlsLocalizerSource {
             ils_frequency: ils_freq_mhz * 1e6,
             center_frequency: center_freq_mhz * 1e6,
             sample_count: 0,
+            window_iq_count: 0,
+            window_clip_count: 0,
             window_samples,
             morse_window_samples,
             env_90_buf: Vec::new(),
@@ -154,6 +158,11 @@ impl Iterator for IlsLocalizerSource {
 
             let freq_offset = self.ils_frequency - self.center_frequency;
             self.sample_count += samples.len();
+            self.window_iq_count += samples.len();
+            self.window_clip_count += samples
+                .iter()
+                .filter(|s| s.re.abs() >= 0.98 || s.im.abs() >= 0.98)
+                .count();
 
             let (env_90, env_150, audio) = self.demodulator.demodulate(&samples, freq_offset);
 
@@ -176,6 +185,16 @@ impl Iterator for IlsLocalizerSource {
                     &self.env_150_buf[..self.window_samples.min(self.env_150_buf.len())],
                     &self.audio_buf[..self.window_samples],
                 );
+
+                let quality = metrics::compute_ils_quality(
+                    &self.audio_buf[..self.window_samples],
+                    &self.env_90_buf[..self.window_samples.min(self.env_90_buf.len())],
+                    &self.env_150_buf[..self.window_samples.min(self.env_150_buf.len())],
+                    self.demodulator.audio_rate(),
+                    Some(self.window_clip_count as f64 / self.window_iq_count.max(1) as f64),
+                );
+                self.window_iq_count = 0;
+                self.window_clip_count = 0;
 
                 let ddm_data = match ddm_result {
                     Ok(result) => (
@@ -256,6 +275,7 @@ impl Iterator for IlsLocalizerSource {
                     metrics::round_decimals(signal_strength, 4),
                     self.current_ident.clone(),
                 )
+                .with_quality(quality)
                 .with_morse_debug(morse_debug);
 
                 // Consume the processed window, keeping any overflow

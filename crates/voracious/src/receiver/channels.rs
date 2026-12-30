@@ -62,6 +62,7 @@ struct Channel {
     processor: VorProcessor,
     window_iq_count: usize,
     window_clip_count: usize,
+    meter: metrics::ChannelMeter,
     options: DumpOptions,
     /// Opened at the first samples, named after their time.
     dumps: Option<Dumps>,
@@ -138,6 +139,7 @@ impl VorChannels {
             processor,
             window_iq_count: 0,
             window_clip_count: 0,
+            meter: metrics::ChannelMeter::default(),
             options,
             dumps: None,
         }
@@ -261,6 +263,7 @@ impl VorChannels {
                 channel.demodulator.demodulate_channel(samples, offset);
             channel.window_iq_count += samples.len();
             channel.window_clip_count += clipped;
+            channel.meter.push(&baseband, audio_rate);
 
             if channel.dumps.is_none() && !channel.options.is_empty() {
                 channel.dumps = Some(Dumps::open(
@@ -287,13 +290,16 @@ impl VorChannels {
             if channel.processor.accumulate(&audio, &var_30, &ref_30) {
                 let clipping = (channel.window_iq_count > 0)
                     .then(|| channel.window_clip_count as f64 / channel.window_iq_count as f64);
-                if let Some(output) =
+                if let Some(mut output) =
                     channel
                         .processor
                         .emit(end_unix, clipping, channel.window_iq_count, audio_rate)
                 {
                     channel.window_iq_count = 0;
                     channel.window_clip_count = 0;
+                    let (level, noise_floor) = channel.meter.take();
+                    output.signal_quality.level_dbfs = level;
+                    output.signal_quality.noise_floor_dbfs = noise_floor;
                     let radial = VorRadial::new(
                         metrics::round_decimals(end_unix, 5),
                         metrics::round_decimals(output.radial, 2),

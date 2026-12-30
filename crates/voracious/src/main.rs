@@ -46,8 +46,8 @@ struct Cli {
     #[arg(long)]
     debug_morse: bool,
 
-    /// Play a VOR's Morse ident on the soundcard: the first VOR, or the one
-    /// given (`--audio 115.3M`)
+    /// Play the Morse ident on the soundcard: the ILS's, the first VOR's, or
+    /// that of the VOR given (`--audio 115.3M`)
     #[arg(long, num_args = 0..=1, value_parser = parse_frequency_mhz)]
     audio: Option<Option<f64>>,
 
@@ -109,9 +109,6 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let is_wav = input_str.ends_with(".wav") || input_str.ends_with(".WAV");
     let is_device_uri = voracious::device_uri::is_device_uri(&input_str);
 
-    if cli.audio.is_some() && is_wav && cli.ils_freq.is_some() {
-        return Err("--audio is not supported for ILS WAV inputs".into());
-    }
     if is_wav && cli.vor_freq.len() > 1 {
         return Err("a WAV holds one VOR's audio: give one -v".into());
     }
@@ -141,13 +138,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Handle WAV files separately (no need for sample-rate or center-freq)
     if is_wav {
         if let Some(ils_freq) = cli.ils_freq {
-            let source = WavIlsLocalizerSource::new(
+            let mut source = WavIlsLocalizerSource::new(
                 &cli.input,
                 ils_freq,
                 cli.window,
                 cli.morse_window,
                 cli.debug_morse,
             )?;
+            if let Some(audio) = audio_output {
+                source.set_audio_output(audio);
+            }
 
             for result in source {
                 println!("{}", serde_json::to_string(&result?)?);

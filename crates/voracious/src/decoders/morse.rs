@@ -42,6 +42,96 @@ pub fn decode_morse_ident(
     (ident, all_tokens, attempts)
 }
 
+/// Decode the ident of an ILS from its envelope.
+///
+/// Unlike [`decode_morse_ident`], made for the three letters of a VOR, it
+/// takes whole idents only, from 2 to 4 letters, with a silence on each
+/// side, and rejects those whose elements do not keep to the Morse timing.
+/// The same ident must come out of several thresholds.
+pub fn decode_ils_ident(
+    env: &[f64],
+    sample_rate: f64,
+) -> (Option<String>, Vec<String>, Vec<MorseDecodeAttempt>) {
+    /// Thresholds, between the levels of the silence and of the tone
+    const FRACTIONS: [f64; 5] = [0.3, 0.4, 0.5, 0.6, 0.7];
+    let mut sorted = env.to_vec();
+    sorted.sort_unstable_by(f64::total_cmp);
+    let Some(last) = sorted.len().checked_sub(1) else {
+        return (None, Vec::new(), Vec::new());
+    };
+    let level = |q: f64| sorted[(q * last as f64) as usize];
+    let (silence, tone) = (level(0.1), level(0.95));
+
+    let mut words = Vec::new();
+    let mut attempts = Vec::new();
+    for fraction in FRACTIONS {
+        let threshold = silence + fraction * (tone - silence);
+        let mut bits: Vec<bool> = env.iter().map(|&x| x > threshold).collect();
+        suppress_short_runs(&mut bits, (sample_rate * 0.03).round().max(1.0) as usize);
+        let runs = run_lengths(&bits);
+        let on: Vec<usize> = runs.iter().filter(|r| r.0).map(|r| r.1).collect();
+        let dot = estimate_dot_len(&on).filter(|dot| (0.05..=0.25).contains(&(dot / sample_rate)));
+        let found = dot.map_or_else(Vec::new, |dot| whole_words(&runs, dot));
+        attempts.push(MorseDecodeAttempt {
+            threshold_k: fraction,
+            on_ratio: on.iter().sum::<usize>() as f64 / bits.len() as f64,
+            dot_ms: dot.map(|dot| dot * 1000.0 / sample_rate),
+            tokens_found: found.len(),
+            sample_tokens: found.iter().take(5).cloned().collect(),
+        });
+        words.extend(found);
+    }
+
+    let mut counts: HashMap<&str, usize> = HashMap::new();
+    for word in &words {
+        *counts.entry(word).or_insert(0) += 1;
+    }
+    let ident = counts
+        .into_iter()
+        .max_by_key(|&(word, n)| (n, std::cmp::Reverse(word)))
+        // Most of the thresholds, and of what was read
+        .filter(|&(_, n)| 2 * n > FRACTIONS.len() && 2 * n > words.len())
+        .map(|(word, _)| word.to_string());
+    (ident, words, attempts)
+}
+
+/// The words of 2 to 4 letters between two silences, in regular Morse.
+fn whole_words(runs: &[(bool, usize)], dot: f64) -> Vec<String> {
+    // Silences between idents last seconds, those between letters 3 dots
+    let is_silence = |&(on, n): &(bool, usize)| !on && n as f64 >= 5.0 * dot;
+    let mut parts: Vec<_> = runs.split(is_silence).collect();
+    // The first and the last may be cut by the window
+    parts.pop();
+    parts
+        .into_iter()
+        .skip(1)
+        .filter_map(|part| {
+            let word = regular_word(part, dot)?;
+            (2..=4).contains(&word.len()).then_some(word)
+        })
+        .collect()
+}
+
+/// The letters of a word; None if an element, a gap or a letter is not valid.
+fn regular_word(runs: &[(bool, usize)], dot: f64) -> Option<String> {
+    let mut word = String::new();
+    let mut code = String::new();
+    for &(on, n) in runs {
+        let dots = n as f64 / dot;
+        match (on, dots) {
+            (true, 0.5..1.8) => code.push('.'),
+            (true, 2.2..4.0) => code.push('-'),
+            (false, ..2.0) => {}
+            (false, _) => word.push(morse_to_char(&std::mem::take(&mut code))?),
+            _ => return None,
+        }
+    }
+    word.push(morse_to_char(&code)?);
+    word.chars()
+        .all(|c| c.is_ascii_alphabetic())
+        .then_some(word)
+}
+
 fn decode_tokens_from_env(env: &[f64], sample_rate: f64) -> (Vec<String>, Vec<MorseDecodeAttempt>) {
     let mean = env.iter().sum::<f64>() / env.len() as f64;
     let var = env
@@ -385,4 +475,75 @@ pub struct MorseDecodeAttempt {
     pub dot_ms: Option<f64>,
     pub tokens_found: usize,
     pub sample_tokens: Vec<String>,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::decoders::ils_loc::ident_envelope;
+
+    const RATE: f64 = 9_000.0;
+
+    /// 15 s of audio: the ident every 6 s, 90 and 150 Hz tones, noise
+    fn audio(codes: &[&str], tone: f64, noise: f64, seed: u32) -> Vec<f64> {
+        const DOT: usize = 1_080; // 0.12 s
+        let mut keyed = vec![false; 9_000];
+        while keyed.len() < 135_000 {
+            let start = keyed.len();
+            for code in codes {
+                for element in code.chars() {
+                    keyed.extend(vec![true; DOT * if element == '-' { 3 } else { 1 }]);
+                    keyed.extend(vec![false; DOT]);
+                }
+                keyed.extend(vec![false; 2 * DOT]);
+            }
+            keyed.resize((start + 54_000).max(keyed.len() + 5 * DOT), false);
+        }
+        keyed.truncate(135_000);
+        let mut state = seed;
+        keyed
+            .iter()
+            .enumerate()
+            .map(|(i, &on)| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                let random = f64::from(state) / f64::from(u32::MAX) * 2.0 - 1.0;
+                let sine = |f: f64| (2.0 * std::f64::consts::PI * f * i as f64 / RATE).sin();
+                let ident = if on { tone * sine(1020.0) } else { 0.0 };
+                0.2 * sine(90.0) + 0.2 * sine(150.0) + ident + noise * random
+            })
+            .collect()
+    }
+
+    #[test]
+    fn ils_idents_of_two_to_four_letters() {
+        for (ident, codes) in [
+            ("IKL", &["..", "-.-", ".-.."][..]),
+            // The last letters are too short for the VOR's decoder
+            ("NSA", &["-.", "...", ".-"]),
+            ("TBN", &["-", "-...", "-."]),
+            ("DF", &["-..", "..-."]),
+            ("IMSE", &["..", "--", "...", "."]),
+        ] {
+            for seed in 1..=3 {
+                let env = ident_envelope(&audio(codes, 0.1, 0.1, seed), RATE);
+                assert_eq!(
+                    decode_ils_ident(&env, RATE).0.as_deref(),
+                    Some(ident),
+                    "{seed}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn no_ils_ident_in_noise() {
+        for seed in 1..=15 {
+            let env = ident_envelope(&audio(&[".."], 0.0, 0.1, seed), RATE);
+            let (ident, words, _) = decode_ils_ident(&env, RATE);
+            assert_eq!(ident, None, "{seed} {words:?}");
+        }
+        assert_eq!(decode_ils_ident(&[], RATE).0, None);
+    }
 }

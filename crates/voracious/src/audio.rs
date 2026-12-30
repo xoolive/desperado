@@ -3,6 +3,8 @@
 
 use biquad::{Biquad, Coefficients, DirectForm1, ToHertz, Type};
 use crossbeam_channel::{Sender, TrySendError, bounded};
+use num_complex::Complex;
+use std::collections::VecDeque;
 use std::io;
 use std::time::{Duration, Instant};
 use tinyaudio::prelude::*;
@@ -10,19 +12,170 @@ use tinyaudio::prelude::*;
 /// Playback sample rate in Hz.
 pub const AUDIO_RATE: usize = 48_000;
 
-/// Stateful narrowband Morse monitor with peak normalization and a continuous
-/// linear resampling grid. Does not access a sound device.
+/// Center of the ident band, in Hz.
+const TONE: f64 = 1020.0;
+/// Quality factor of the ident band, 80 Hz wide.
+const BAND_Q: f64 = TONE / 80.0;
+
+/// Stateful Morse monitor with peak normalization and a continuous linear
+/// resampling grid. Does not access a sound device.
+///
+/// The ident's tone is followed within the 80 Hz around 1020 Hz, isolated by
+/// a much narrower filter, and what does not stand out of the noise measured
+/// beside it for as long as a dot is turned down: nothing is heard between
+/// the idents.
 pub struct MorseMonitor {
     rate: f64,
-    filters: [DirectForm1<f64>; 2],
+    /// The first sample: starting from the carrier's level avoids a transient
+    offset: Option<f64>,
+    band: [DirectForm1<f64>; 2],
+    /// Brings `TONE` to 0 Hz
+    oscillator: Complex<f64>,
+    step: Complex<f64>,
+    baseband: ComplexLowpass<1>,
+    last: Complex<f64>,
+    /// Rotation of the tone per sample, averaged: its argument is the
+    /// distance from `TONE`
+    rotation: Complex<f64>,
+    /// Phase of the followed tone, from that of `TONE`
+    phasor: Complex<f64>,
+    narrow: ComplexLowpass<2>,
+    /// Brings the bands on each side of the tone to 0 Hz
+    sides: [Shifter; 2],
+    /// Mean power of the noise there, and the weight of what it averages
+    noise: (f64, f64),
     peak: f64,
-    release: f64,
+    gate: Gate,
     previous: Option<f32>,
     phase: f64,
     processed: usize,
 }
 
+/// A band brought to 0 Hz, as wide as the one kept around the tone.
+struct Shifter {
+    oscillator: Complex<f64>,
+    step: Complex<f64>,
+    lowpass: ComplexLowpass<2>,
+}
+
+impl Shifter {
+    fn new(center: f64, rate: f64) -> io::Result<Self> {
+        Ok(Self {
+            oscillator: Complex::new(1.0, 0.0),
+            step: Complex::from_polar(1.0, -std::f64::consts::TAU * center / rate),
+            lowpass: ComplexLowpass::new(MorseMonitor::HALF_WIDTH, rate)?,
+        })
+    }
+
+    fn run(&mut self, x: f64) -> Complex<f64> {
+        let z = self.lowpass.run(self.oscillator * x);
+        self.oscillator *= self.step;
+        z
+    }
+}
+
+/// Lets through what stays open for the length of a short dot, from its very
+/// beginning: the sound is delayed by as much.
+struct Gate {
+    /// Samples per block: the opening is decided once per block
+    block: usize,
+    count: usize,
+    delayed: VecDeque<f64>,
+    /// Openings asked for the latest blocks
+    asked: VecDeque<f64>,
+    /// Their least over `BLOCKS` blocks
+    kept: VecDeque<f64>,
+    /// Gains at the ends of the block being played
+    ramp: (f64, f64),
+}
+
+impl Gate {
+    /// Length of the shortest sound let through, in blocks of 5 ms
+    const BLOCKS: usize = 13;
+
+    fn new(rate: f64) -> Self {
+        let block = (rate * 0.005).round().max(1.0) as usize;
+        Self {
+            block,
+            count: 0,
+            delayed: VecDeque::from(vec![0.0; block * Self::BLOCKS]),
+            asked: VecDeque::from(vec![0.0; Self::BLOCKS]),
+            kept: VecDeque::from(vec![0.0; Self::BLOCKS]),
+            ramp: (0.0, 0.0),
+        }
+    }
+
+    fn run(&mut self, x: f64, opening: impl FnOnce() -> f64) -> f64 {
+        self.delayed.push_back(x);
+        let x = self.delayed.pop_front().unwrap_or(0.0);
+        let position = self.count as f64 / self.block as f64;
+        let gain = self.ramp.0 + (self.ramp.1 - self.ramp.0) * position;
+        self.count += 1;
+        if self.count == self.block {
+            self.count = 0;
+            let push = |values: &mut VecDeque<f64>, value| {
+                values.pop_front();
+                values.push_back(value);
+            };
+            push(&mut self.asked, opening());
+            push(
+                &mut self.kept,
+                self.asked.iter().copied().fold(1.0, f64::min),
+            );
+            self.ramp = (self.ramp.1, self.kept.iter().copied().fold(0.0, f64::max));
+        }
+        x * gain
+    }
+}
+
+/// Butterworth lowpass of a complex signal, of order 2 `N`.
+struct ComplexLowpass<const N: usize>([[DirectForm1<f64>; N]; 2]);
+
+impl<const N: usize> ComplexLowpass<N> {
+    fn new(cutoff: f64, rate: f64) -> io::Result<Self> {
+        let mut sections = Vec::with_capacity(N);
+        for k in 0..N {
+            let angle = std::f64::consts::PI * (2 * k + 1) as f64 / (4 * N) as f64;
+            let coefficients =
+                Coefficients::from_params(Type::LowPass, rate.hz(), cutoff.hz(), 0.5 / angle.cos())
+                    .map_err(|e| io::Error::other(format!("Morse playback filter: {e:?}")))?;
+            sections.push(coefficients);
+        }
+        let sections: [_; N] = std::array::from_fn(|k| DirectForm1::new(sections[k]));
+        Ok(Self([sections, sections]))
+    }
+
+    fn run(&mut self, z: Complex<f64>) -> Complex<f64> {
+        let [re, im] = &mut self.0;
+        Complex::new(
+            re.iter_mut().fold(z.re, |x, section| section.run(x)),
+            im.iter_mut().fold(z.im, |x, section| section.run(x)),
+        )
+    }
+}
+
 impl MorseMonitor {
+    /// Half-width of the band kept around the tone, in Hz. A dot lasts some
+    /// 0.1 s: narrower, it would lose its shape.
+    const HALF_WIDTH: f64 = 18.0;
+    /// Nothing is heard or measured before: the demodulator and the filters
+    /// settle, in seconds
+    const SETTLING: f64 = 0.15;
+    /// Averaging time of the tone's frequency, in seconds
+    const TRACKING: f64 = 3.0;
+    /// Release time of the peak level, in seconds
+    const RELEASE: f64 = 4.0;
+    /// The noise is measured this far from 1020 Hz, on each side
+    const SIDE: f64 = 75.0;
+    /// Averaging time of the noise, in seconds
+    const NOISE: f64 = 1.0;
+    /// Levels between which the sound opens: as fractions of the peak, and
+    /// as multiples of the noise (which exceeds them 3 % and 0.1 % of the time)
+    const OPEN_PEAK: (f64, f64) = (0.25, 0.5);
+    const OPEN_NOISE: (f64, f64) = (1.85, 2.6);
+    /// Gain in the silences: −40 dB
+    const SILENCE: f64 = 0.01;
+
     /// Configure monitoring for the demodulator's actual audio rate.
     pub fn new(input_rate: f64) -> io::Result<Self> {
         if !input_rate.is_finite() || input_rate <= 2200.0 {
@@ -34,37 +187,99 @@ impl MorseMonitor {
         // Unlike a 65-tap FIR at 48 kHz, these biquads can isolate the 80 Hz
         // ident band without attenuating its center into PCM16 quantization.
         let coefficients =
-            Coefficients::from_params(Type::BandPass, input_rate.hz(), 1020.0.hz(), 1020.0 / 80.0)
+            Coefficients::from_params(Type::BandPass, input_rate.hz(), TONE.hz(), BAND_Q)
                 .map_err(|e| io::Error::other(format!("Morse playback filter: {e:?}")))?;
         Ok(Self {
             rate: input_rate,
-            filters: [
+            offset: None,
+            band: [
                 DirectForm1::new(coefficients),
                 DirectForm1::new(coefficients),
             ],
+            oscillator: Complex::new(1.0, 0.0),
+            step: Complex::from_polar(1.0, -std::f64::consts::TAU * TONE / input_rate),
+            baseband: ComplexLowpass::new(60.0, input_rate)?,
+            last: Complex::new(0.0, 0.0),
+            rotation: Complex::new(0.0, 0.0),
+            phasor: Complex::new(1.0, 0.0),
+            narrow: ComplexLowpass::new(Self::HALF_WIDTH, input_rate)?,
+            sides: [
+                Shifter::new(TONE - Self::SIDE, input_rate)?,
+                Shifter::new(TONE + Self::SIDE, input_rate)?,
+            ],
+            noise: (0.0, 0.0),
             peak: 0.0,
-            release: (-1.0 / (3.0 * input_rate)).exp(),
+            gate: Gate::new(input_rate),
             previous: None,
             phase: 0.0,
             processed: 0,
         })
     }
 
+    /// One input sample to one output sample, at the input rate.
+    fn filter(&mut self, sample: f64) -> f32 {
+        let sample = if sample.is_finite() { sample } else { 0.0 };
+        let mut x = sample - *self.offset.get_or_insert(sample);
+        let [below, above] = &mut self.sides;
+        let noise = (below.run(x).norm_sqr() + above.run(x).norm_sqr()) / 2.0;
+        for filter in &mut self.band {
+            // Its gain at the centre is Q: back to 1, to compare with the noise
+            x = filter.run(x) / BAND_Q;
+        }
+        let z = self.baseband.run(self.oscillator * x);
+        self.oscillator *= self.step;
+        self.processed = self.processed.saturating_add(1);
+        let elapsed = self.processed as f64 / self.rate - Self::SETTLING;
+        if elapsed < 0.0 {
+            return 0.0;
+        }
+
+        // Follow the tone. Weighted by the power: the noise of the silences
+        // counts little, and it is centred.
+        let weight = 1.0 / (Self::TRACKING * self.rate);
+        self.rotation += (z * self.last.conj() * z.norm_sqr() - self.rotation) * weight;
+        self.last = z;
+        let limit = std::f64::consts::TAU * 50.0 / self.rate;
+        let turn = Complex::from_polar(1.0, self.rotation.arg().clamp(-limit, limit));
+        self.phasor *= turn;
+
+        let tone = self.narrow.run(z * self.phasor.conj());
+        let level = tone.norm();
+        self.peak = level.max(self.peak * (-1.0 / (Self::RELEASE * self.rate)).exp());
+        // Back to the tone's own pitch
+        let heard = (tone * self.phasor * self.oscillator.conj()).re;
+        if self.processed.is_multiple_of(1024) {
+            self.oscillator /= self.oscillator.norm();
+            self.phasor /= self.phasor.norm();
+            for side in &mut self.sides {
+                side.oscillator /= side.oscillator.norm();
+            }
+        }
+
+        let weight = 1.0 / (Self::NOISE * self.rate);
+        self.noise.0 += (noise - self.noise.0) * weight;
+        self.noise.1 += (1.0 - self.noise.1) * weight;
+        let noise = (self.noise.0 / self.noise.1).sqrt();
+
+        let peak = self.peak.max(1e-12);
+        let opening = || {
+            let low = (Self::OPEN_PEAK.0 * peak).max(Self::OPEN_NOISE.0 * noise);
+            let high = (Self::OPEN_PEAK.1 * peak).max(Self::OPEN_NOISE.1 * noise);
+            let open = ((level - low) / (high - low)).clamp(0.0, 1.0);
+            Self::SILENCE + (1.0 - Self::SILENCE) * open * open * (3.0 - 2.0 * open)
+        };
+        let gain = (0.2 / peak).min(100_000.0);
+        let heard = self.gate.run(heard * gain, opening);
+        heard.clamp(-0.2, 0.2) as f32
+    }
+
     /// Render normalized mono PCM at [`AUDIO_RATE`], preserving state across
-    /// chunks. A 20 ms fade-in avoids amplifying the initial filter transient.
+    /// chunks. It lags by about 0.1 s, and starts by a short silence while filters settle.
     pub fn process(&mut self, input: &[f64]) -> Vec<f32> {
         let mut output = Vec::new();
         let step = self.rate / AUDIO_RATE as f64;
         for &sample in input {
-            let mut x = if sample.is_finite() { sample } else { 0.0 };
-            for filter in &mut self.filters {
-                x = filter.run(x);
-            }
-            self.peak = x.abs().max(self.peak * self.release);
-            let gain = (0.2 / self.peak.max(1e-12)).min(100_000.0);
-            let fade = (self.processed as f64 / (self.rate * 0.02)).min(1.0);
-            let current = (x * gain * fade).clamp(-0.2, 0.2) as f32;
-            self.processed = self.processed.saturating_add(1);
+            let current = self.filter(sample);
             match self.previous {
                 None => {
                     output.push(current);
@@ -239,6 +454,63 @@ mod tests {
                 .process(&vec![0.0; 48000]),
             vec![0.0; 48000]
         );
+    }
+
+    #[test]
+    fn weak_morse_stands_out_of_the_noise() {
+        // Tones at the ends of the usual tolerance, on a carrier, in noise
+        // 6 dB below the ident over 80 Hz; dots and dashes of 0.12 s
+        let rate = 9_000.0;
+        for tone in [1000.0, 1020.0, 1040.0] {
+            let mut state = 1_u32;
+            let on = |i: usize| i % 9720 < 3240 && i / 9720 % 5 < 4;
+            let input: Vec<_> = (0..180_000)
+                .map(|i| {
+                    state ^= state << 13;
+                    state ^= state >> 17;
+                    state ^= state << 5;
+                    let noise = f64::from(state) / f64::from(u32::MAX) * 2.0 - 1.0;
+                    let ident = if on(i) { 0.05 } else { 0.0 };
+                    1.0 + ident * (TAU * tone * i as f64 / rate).sin() + 0.22 * noise
+                })
+                .collect();
+            let mut monitor = MorseMonitor::new(rate).unwrap();
+            let output: Vec<f32> = input.iter().map(|&x| monitor.filter(x)).collect();
+            let mut power = [(0.0, 0); 2];
+            for (i, &x) in output.iter().enumerate().skip(90_000) {
+                // Middles of the elements, past the delay of the filters
+                let position = (i % 9720) as f64 / 3240.0;
+                let slot = match position {
+                    0.6..1.0 => 1,
+                    1.7..2.9 => 0,
+                    _ => continue,
+                };
+                if slot == 1 && !on(i) {
+                    continue;
+                }
+                power[slot].0 += f64::from(x).powi(2);
+                power[slot].1 += 1;
+            }
+            let [silence, ident] = power.map(|(sum, n)| sum / f64::from(n));
+            let contrast = 10.0 * (ident / silence).log10();
+            assert!(contrast > 25.0, "{tone} Hz: {contrast:.1} dB");
+        }
+    }
+
+    #[test]
+    fn noise_alone_is_silent() {
+        let mut state = 7_u32;
+        let input: Vec<_> = (0..540_000)
+            .map(|_| {
+                state ^= state << 13;
+                state ^= state >> 17;
+                state ^= state << 5;
+                1.0 + f64::from(state) / f64::from(u32::MAX)
+            })
+            .collect();
+        let output = MorseMonitor::new(9_000.0).unwrap().process(&input);
+        let heard = output.iter().filter(|x| x.abs() > 0.02).count();
+        assert!(heard * 100 < output.len(), "{heard} of {}", output.len());
     }
 
     #[test]

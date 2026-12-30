@@ -4,17 +4,19 @@
 //! This module demodulates ILS localizer signals to extract:
 //! - **90 Hz tone**: Amplitude modulation deeper on left side of centreline
 //! - **150 Hz tone**: Amplitude modulation deeper on right side of centreline
-//! - **DDM (Difference in Depth of Modulation)**: Lateral deviation indicator (−1.0 to +1.0)
+//! - **DDM (Difference in Depth of Modulation)**: Lateral deviation indicator (±0.155 at full scale)
 //! - **Morse ident**: 4-letter station identifier on 1020 Hz tone
 //!
 //! ## Demodulation Process
 //!
 //! The `IlsDemodulator` processes raw I/Q samples or WAV audio through these steps:
 //!
-//! 1. **Frequency shifting** (I/Q path): Translates RF carrier to baseband
-//! 2. **Baseband filtering**: 500 Hz lowpass removes RF noise before decimation
-//! 3. **AM envelope detection**: Extracts baseband signal via magnitude (|I² + Q²|)
-//! 4. **Decimation**: Reduces from 1.8 MSps to 9 kHz (decimation factor = 200)
+//! 1. **Channel filtering** (I/Q path): the localizer's channel, at about 45 kS/s
+//! 2. **Carrier search**: the strongest line within ±8 kHz of the nominal frequency, where the
+//!    receiver's error (−46 ppm are −5 kHz) or the carrier of a two-frequency localizer puts it
+//! 3. **Narrow filtering**: ±1.5 kHz around that carrier, at 9 kHz
+//! 4. **Synchronous AM detection**: the part of the signal in phase with the carrier. Unlike the
+//!    magnitude, it keeps the tones of a carrier weaker than the noise of its channel
 //! 5. **Dual bandpass filtering**:
 //!    - 90 Hz tone: 80–100 Hz bandpass filter
 //!    - 150 Hz tone: 140–160 Hz bandpass filter
@@ -25,23 +27,24 @@
 //! The [`compute_ddm`] function computes:
 //!
 //! ```text
-//! DDM = (depth_90 - depth_150) / (depth_90 + depth_150)
+//! DDM = depth_90 - depth_150
 //! ```
 //!
-//! Where `depth_90` and `depth_150` are the mean envelope amplitudes of the respective tones.
+//! Where `depth_90` and `depth_150` are the mean envelope amplitudes of the respective tones,
+//! divided by the carrier: ICAO's definition. The needle's full scale is 0.155.
+//!
+//! Demodulated audio has lost the carrier. [`estimate_ddm`] then assumes the nominal sum of the
+//! depths, 40 %: its sign and its zero are right, its scale is approximate.
 //!
 //! **Interpretation:**
 //! - **DDM > +0.015**: 90 Hz dominant → left of centreline → fly right
-//! - **|DDM| ≤ 0.015**: on centreline → maintain
+//! - **|DDM| ≤ 0.015**: on centreline (a tenth of the full scale) → maintain
 //! - **DDM < −0.015**: 150 Hz dominant → right of centreline → fly left
-//!
-//! The threshold of 0.015 is the FAA standard for "on-course" guidance.
 //!
 //! ## Filter Design
 //!
 //! All filter parameters (cutoff frequencies, orders, thresholds) are centralized in
 //! the filter configuration. Key design choices:
-//! - **Baseband LPF (500 Hz)**: Preserves both 90 Hz and 150 Hz tones while rejecting RF noise
 //! - **90/150 Hz BPF (order 4)**: Narrow passband (20 Hz wide) for tone isolation
 //! - **Morse envelope LPF (16 Hz stated, ~8 Hz effective)**: Suppresses ~36 Hz Hilbert ripple
 //!   while resolving 100 ms dots at 9 kHz audio rate
@@ -51,26 +54,16 @@
 //!
 //! For pre-recorded audio files, use `IlsDemodulator::new_at_audio_rate` to skip the I/Q
 //! decimation path. For Morse ident extraction over long files, use
-//! `IlsDemodulator::precompute_morse_envelope` to apply zero-phase filtering across the
+//! [`ident_envelope`] to apply zero-phase filtering across the
 //! entire file at once, avoiding edge artifacts from rolling windowed filtering.
 //!
 //! Morse ident decoding is handled by the generic [`super::morse`] module.
 
+use biquad::{Biquad, Coefficients, DirectForm2Transposed, ToHertz, Type};
 use num_complex::Complex;
 use serde::{Deserialize, Serialize};
 
 // ── ILS Filter & Processing Constants ────────────────────────────────────────
-
-/// ILS baseband lowpass filter cutoff frequency (Hz).
-///
-/// Pre-decimation filter removes out-of-band RF noise.
-/// Typical range: 250–1000 Hz at full rate (1.8 MSps).
-/// At post-decimation Nyquist of 4500 Hz (9 kHz rate), 500 Hz cutoff
-/// preserves DC envelope and low-frequency modulation.
-pub const ILS_BASEBAND_LPF_CUTOFF: f64 = 500.0;
-
-/// ILS baseband lowpass filter order.
-pub const ILS_BASEBAND_LPF_ORDER: usize = 5;
 
 /// ILS 90 Hz tone bandpass filter low cutoff (Hz).
 ///
@@ -143,11 +136,14 @@ pub const ILS_MORSE_ENV_LPF_CUTOFF: f64 = 16.0;
 /// each direction (4 total) for sharper roll-off.
 pub const ILS_MORSE_ENV_LPF_ORDER: usize = 4;
 
-/// ILS DDM threshold for on-course (Hz).
+/// ILS DDM threshold for on-course: a tenth of the needle's full scale.
 ///
 /// |DDM| ≤ 0.015 → on centreline
 /// |DDM| > 0.015 → off centreline (left or right)
 pub const ILS_DDM_ON_COURSE_THRESHOLD: f64 = 0.015;
+
+/// Nominal sum of the 90 and 150 Hz modulation depths of a localizer.
+pub const ILS_NOMINAL_MODULATION_SUM: f64 = 0.4;
 
 /// ILS DDM computation threshold (minimum sum of 90 + 150 Hz).
 ///
@@ -162,12 +158,6 @@ pub const ILS_DDM_SUM_MIN: f64 = 1e-9;
 /// maps 0.5 → 1.0 (nominal), <0.1 → <0.2 (weak), >1.0 → 1.0 (clipped).
 pub const ILS_CARRIER_NORMALIZATION: f64 = 0.5;
 
-/// ILS baseband downsampling target audio rate (Hz).
-///
-/// Decimation factor from I/Q rate is calculated as
-/// ceil(input_rate / this_value).
-pub const ILS_DECIMATION_TARGET_RATE: f64 = 9_000.0;
-
 /// Minimum RMS value before signal is considered noise.
 ///
 /// Used in signal normalization across both VOR and ILS.
@@ -180,12 +170,15 @@ pub const SIGNAL_RMS_MIN: f64 = 1e-10;
 /// If both 90 Hz and 150 Hz tones are below noise floor,
 /// DDM is undefined. This threshold gates the calculation.
 pub const MODULATION_DEPTH_MIN: f64 = 1e-9;
+use rustfft::{Fft, FftPlanner};
+use std::collections::VecDeque;
 use std::f64::consts::PI;
+use std::sync::Arc;
 
 use super::error::{Error, IlsDdmResult, Result};
 use super::morse;
+use super::vor::DecimatingFir;
 use crate::dsp_utils::{envelope, hilbert_transform};
-use desperado::dsp::filters::ButterworthFilter;
 use desperado::dsp::iir::{filtfilt_bandpass, filtfilt_lowpass};
 
 /// Sample rate constants for ILS decoding
@@ -201,6 +194,8 @@ pub enum IlsSide {
     OnCourse,
     /// DDM < −0.015: 150 Hz dominant, aircraft is right of centreline → fly left
     Right,
+    /// No usable signal: the DDM means nothing (see [`IlsFrame::valid`])
+    Unknown,
 }
 
 impl IlsSide {
@@ -227,9 +222,14 @@ pub struct IlsFrame {
     pub timestamp: f64,
     /// Localizer centre frequency in MHz (derived from carrier offset + centre freq).
     pub frequency_mhz: f64,
-    /// Difference in Depth of Modulation: (env90 − env150) / (env90 + env150).
-    /// Bounded −1.0..+1.0; positive = left of centreline.
+    /// Difference in Depth of Modulation, as ICAO defines it: 90 Hz depth −
+    /// 150 Hz depth, as a fraction of the carrier. Positive = left of
+    /// centreline; the needle's full scale is 0.155.
     pub ddm: f64,
+    /// The input had no carrier (demodulated audio): `ddm` and the depths
+    /// assume a nominal localizer, see [`estimate_ddm`].
+    #[serde(default)]
+    pub ddm_estimated: bool,
     /// 90 Hz modulation depth as a percentage of total signal (0–100).
     pub mod_90_pct: f64,
     /// 150 Hz modulation depth as a percentage of total signal (0–100).
@@ -241,8 +241,60 @@ pub struct IlsFrame {
     /// Optional debug details about Morse decoding attempts and candidates.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub morse_debug: Option<IlsMorseDebugInfo>,
-    /// Lateral position interpretation derived from DDM.
+    /// Lateral position interpretation derived from DDM, `Unknown` if not valid.
     pub side: IlsSide,
+    /// Whether the localizer's tones were received: see
+    /// [`IlsSignalQuality::is_valid`].
+    #[serde(default = "default_valid")]
+    pub valid: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub signal_quality: Option<IlsSignalQuality>,
+}
+
+fn default_valid() -> bool {
+    true
+}
+
+/// Reception of a localizer over one window
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct IlsSignalQuality {
+    /// Fraction of I/Q samples hitting the ADC's ceiling (I/Q sources only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub clipping_ratio: Option<f64>,
+    /// Mean power in the channel, in dBFS (I/Q sources only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level_dbfs: Option<f64>,
+    /// SNR of each tone, over the 10 Hz around it. −30 dB at least, also
+    /// when unavailable.
+    pub snr_90hz_db: f64,
+    pub snr_150hz_db: f64,
+    /// Sum of the two modulation depths, in percent of the carrier: 40 % for
+    /// a localizer (I/Q sources only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub modulation_sum_pct: Option<f64>,
+    /// Spread of the DDM within the window (0.2 s pieces).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ddm_std: Option<f64>,
+}
+
+impl IlsSignalQuality {
+    /// SNR required of the stronger tone, in dB
+    const MIN_SNR_DB: f64 = 6.0;
+    /// A quarter of the nominal sum of the modulation depths, in percent
+    const MIN_MODULATION_SUM: f64 = 10.0;
+    /// ICAO's maximum is 60 %, noise adds some. Beyond, the "carrier" is
+    /// noise or a spurious line
+    const MAX_MODULATION_SUM: f64 = 70.0;
+
+    /// The stronger tone stands out of the noise and, where the carrier is
+    /// known, modulates it as a localizer's would. An indicator of reception,
+    /// not a navigation flag.
+    pub fn is_valid(&self) -> bool {
+        self.snr_90hz_db.max(self.snr_150hz_db) >= Self::MIN_SNR_DB
+            && self.modulation_sum_pct.is_none_or(|sum| {
+                (Self::MIN_MODULATION_SUM..=Self::MAX_MODULATION_SUM).contains(&sum)
+            })
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -259,6 +311,216 @@ pub struct IlsMorseCandidate {
     pub confidence: f64,
 }
 
+/// 4th order Butterworth lowpass of a complex signal, stateful.
+struct ComplexLowpass([[DirectForm2Transposed<f64>; 2]; 2]);
+
+impl ComplexLowpass {
+    fn new(cutoff: f64, sample_rate: f64) -> Self {
+        // Poles of a 4th order Butterworth filter
+        const Q: [f64; 2] = [0.541_196_1, 1.306_563];
+        let sections = Q.map(|q| {
+            let coefficients =
+                Coefficients::from_params(Type::LowPass, sample_rate.hz(), cutoff.hz(), q)
+                    .expect("the cutoff is far below the audio rate");
+            DirectForm2Transposed::new(coefficients)
+        });
+        Self([sections, sections])
+    }
+
+    /// Delay of the low frequencies, in seconds
+    fn delay(cutoff: f64) -> f64 {
+        2.613 / (2.0 * PI * cutoff)
+    }
+
+    fn run(&mut self, z: Complex<f64>) -> Complex<f64> {
+        let [re, im] = &mut self.0;
+        Complex::new(
+            re.iter_mut().fold(z.re, |x, section| section.run(x)),
+            im.iter_mut().fold(z.im, |x, section| section.run(x)),
+        )
+    }
+}
+
+/// Amplitude of a tone, sample by sample: the band around it is brought down
+/// to 0 Hz, then lowpass filtered. The state goes on from chunk to chunk.
+struct ToneDetector {
+    oscillator: Complex<f64>,
+    step: Complex<f64>,
+    lowpass: ComplexLowpass,
+}
+
+impl ToneDetector {
+    fn new(low: f64, high: f64, sample_rate: f64) -> Self {
+        let center = (low + high) / 2.0;
+        Self {
+            oscillator: Complex::new(1.0, 0.0),
+            step: Complex::from_polar(1.0, -2.0 * PI * center / sample_rate),
+            lowpass: ComplexLowpass::new((high - low) / 2.0, sample_rate),
+        }
+    }
+
+    fn envelope(&mut self, audio: &[f64]) -> Vec<f64> {
+        let mut z = self.oscillator;
+        let envelope = audio
+            .iter()
+            .map(|&x| {
+                let shifted = z * x;
+                z *= self.step;
+                2.0 * self.lowpass.run(shifted).norm()
+            })
+            .collect();
+        self.oscillator = z / z.norm();
+        envelope
+    }
+}
+
+/// From the I/Q to the AM audio of the localizer: channel filter, carrier
+/// search and synchronous detection. The output does not depend on how the
+/// input is cut in chunks.
+struct Channel {
+    /// Shifts the nominal frequency to 0 Hz, at the I/Q rate
+    oscillator: Complex<f64>,
+    /// Lowpass and decimation to about 45 kS/s
+    wide: DecimatingFir,
+    rate: f64,
+    /// Channel samples not demodulated yet
+    pending: Vec<Complex<f32>>,
+    /// The latest `SEARCH` channel samples, where the carrier is searched
+    recent: Vec<Complex<f32>>,
+    fft: Arc<dyn Fft<f32>>,
+    /// Frequency of the carrier from the nominal one, in Hz
+    carrier: f64,
+    /// Shifts the carrier to 0 Hz, at the channel's rate
+    carrier_oscillator: Complex<f64>,
+    /// Lowpass and decimation to the audio rate
+    narrow: DecimatingFir,
+    carrier_filter: ComplexLowpass,
+    /// Samples waiting for the carrier's phase, delayed by its filter
+    delayed: VecDeque<Complex<f64>>,
+}
+
+impl Channel {
+    /// Channel samples demodulated at once: 0.09 s
+    const BLOCK: usize = 4096;
+    /// Channel samples where the carrier is searched: 0.36 s, bins of 2.7 Hz
+    const SEARCH: usize = 16_384;
+    /// The carrier is searched this far from the nominal frequency, in Hz.
+    /// The next localizers are 50 kHz away.
+    const RANGE: f64 = 8_000.0;
+    /// Bandwidth on each side for the carrier alone, in Hz: far below its
+    /// 90 Hz sidebands, above the error of the search
+    const CARRIER_CUTOFF: f64 = 25.0;
+
+    /// The channel, and the audio rate.
+    fn new(sample_rate: f64) -> (Self, f64) {
+        let wide = ((sample_rate / 45_000.0).round() as usize).max(1);
+        let rate = sample_rate / wide as f64;
+        let narrow = ((rate / ILS_AUDIO_RATE).round() as usize).max(1);
+        let audio_rate = rate / narrow as f64;
+        let delay = (ComplexLowpass::delay(Self::CARRIER_CUTOFF) * audio_rate).round() as usize;
+        let channel = Self {
+            oscillator: Complex::new(1.0, 0.0),
+            // Flat over ±9 kHz, nothing folds there
+            wide: DecimatingFir::with_band(sample_rate, wide, 20_000.0, 22_000.0),
+            rate,
+            pending: Vec::new(),
+            recent: Vec::new(),
+            fft: FftPlanner::new().plan_fft_forward(Self::SEARCH),
+            carrier: 0.0,
+            carrier_oscillator: Complex::new(1.0, 0.0),
+            // Flat over ±1.5 kHz, nothing folds there
+            narrow: DecimatingFir::with_band(rate, narrow, 3_000.0, 3_000.0),
+            carrier_filter: ComplexLowpass::new(Self::CARRIER_CUTOFF, audio_rate),
+            delayed: VecDeque::from(vec![Complex::new(0.0, 0.0); delay]),
+        };
+        (channel, audio_rate)
+    }
+
+    fn process(&mut self, iq: &[Complex<f32>], freq_offset: f64, sample_rate: f64) -> Vec<f64> {
+        let shifted = shift(iq, freq_offset / sample_rate, &mut self.oscillator);
+        self.pending.extend(self.wide.process(&shifted));
+        let mut audio = Vec::new();
+        while self.pending.len() >= Self::BLOCK {
+            let block: Vec<_> = self.pending.drain(..Self::BLOCK).collect();
+            self.recent.extend_from_slice(&block);
+            let excess = self.recent.len().saturating_sub(Self::SEARCH);
+            self.recent.drain(..excess);
+            if let Some(carrier) = self.find_carrier() {
+                self.carrier = carrier;
+            }
+            let shifted = shift(
+                &block,
+                self.carrier / self.rate,
+                &mut self.carrier_oscillator,
+            );
+            for z in self.narrow.process(&shifted) {
+                let z = Complex::new(f64::from(z.re), f64::from(z.im));
+                let carrier = self.carrier_filter.run(z);
+                self.delayed.push_back(z);
+                let z = self.delayed.pop_front().unwrap_or(z);
+                let level = carrier.norm();
+                audio.push(if level > 0.0 {
+                    (z * carrier.conj()).re / level
+                } else {
+                    0.0
+                });
+            }
+        }
+        audio
+    }
+
+    /// The strongest line of the channel, if it stands out of the noise.
+    fn find_carrier(&self) -> Option<f64> {
+        /// Power over the median of the spectrum. Noise exceeds the median
+        /// 20 times once in 10⁶ bins; its strongest bin must not pull the
+        /// frequency.
+        const MIN_RATIO: f32 = 30.0;
+        let n = self.recent.len() as f64;
+        let mut spectrum: Vec<_> = self
+            .recent
+            .iter()
+            .enumerate()
+            .map(|(i, z)| z * (0.5 - 0.5 * (2.0 * PI * i as f64 / n).cos()) as f32)
+            .collect();
+        spectrum.resize(Self::SEARCH, Complex::new(0.0, 0.0));
+        self.fft.process(&mut spectrum);
+        let bin = self.rate / Self::SEARCH as f64;
+        let range = ((Self::RANGE / bin) as isize).min(Self::SEARCH as isize / 2 - 1);
+        let power = |k: isize| spectrum[k.rem_euclid(Self::SEARCH as isize) as usize].norm_sqr();
+        let mut powers: Vec<f32> = (-range..=range).map(power).collect();
+        let best = (-range..=range).max_by(|&a, &b| power(a).total_cmp(&power(b)))?;
+        let (_, median, _) = powers.select_nth_unstable_by(range as usize, f32::total_cmp);
+        if power(best) <= MIN_RATIO * *median {
+            return None;
+        }
+        // Between the bins: the centre of the line
+        let line = (best - 2..=best + 2).map(|k| (k as f64, f64::from(power(k))));
+        let (sum, total) = line.fold((0.0, 0.0), |(s, t), (k, p)| (s + k * p, t + p));
+        Some(sum / total * bin)
+    }
+}
+
+/// Shift down by `frequency`, in cycles per sample. The oscillator goes on
+/// from call to call.
+fn shift(
+    samples: &[Complex<f32>],
+    frequency: f64,
+    oscillator: &mut Complex<f64>,
+) -> Vec<Complex<f32>> {
+    let step = Complex::from_polar(1.0, -2.0 * PI * frequency);
+    let mut z = *oscillator;
+    let shifted = samples
+        .iter()
+        .map(|&s| {
+            let shifted = s * Complex::new(z.re as f32, z.im as f32);
+            z *= step;
+            shifted
+        })
+        .collect();
+    *oscillator = z / z.norm();
+    shifted
+}
+
 /// ILS localizer demodulator.
 ///
 /// Processes raw cf32 I/Q samples at 1.8 MSps and extracts 90 Hz / 150 Hz
@@ -266,80 +528,42 @@ pub struct IlsMorseCandidate {
 pub struct IlsLocalizerDemodulator {
     /// Input I/Q sample rate in Hz.
     pub sample_rate: f64,
-    /// Decimated audio sample rate in Hz (= sample_rate / decim_factor).
+    /// Audio sample rate in Hz, about 9 kHz.
     pub audio_rate: f64,
-    decim_factor: usize,
-
-    // Filters applied at the full I/Q sample rate
-    baseband_lpf: ButterworthFilter,
+    /// None for demodulated audio
+    channel: Option<Channel>,
 
     // Filters applied at the decimated audio rate
-    bpf_90: ButterworthFilter,
-    bpf_150: ButterworthFilter,
+    tone_90: ToneDetector,
+    tone_150: ToneDetector,
 }
 
 impl IlsLocalizerDemodulator {
     /// Create a new demodulator for the given I/Q sample rate.
     ///
-    /// With the default 1.8 MSps input the decimation factor is 200,
-    /// yielding a 9 kHz audio rate.
+    /// 1.8 MSps yield a 9 kHz audio rate; other rates, the nearest one an
+    /// integer decimation gives.
     pub fn new(sample_rate: u32) -> Self {
-        let sample_rate_f = sample_rate as f64;
-        // Keep the audio rate at exactly 9 kHz regardless of rounding
-        let decim_factor = ((sample_rate_f / ILS_AUDIO_RATE).round() as usize).max(1);
-        let audio_rate = sample_rate_f / decim_factor as f64;
-
+        let sample_rate = f64::from(sample_rate);
+        let (channel, audio_rate) = Channel::new(sample_rate);
         Self {
-            sample_rate: sample_rate_f,
-            audio_rate,
-            decim_factor,
-
-            baseband_lpf: ButterworthFilter::lowpass(
-                ILS_BASEBAND_LPF_CUTOFF,
-                sample_rate_f,
-                ILS_BASEBAND_LPF_ORDER,
-            ),
-
-            bpf_90: ButterworthFilter::bandpass(
-                ILS_90HZ_BPF_LOW,
-                ILS_90HZ_BPF_HIGH,
-                audio_rate,
-                ILS_90HZ_BPF_ORDER,
-            ),
-            bpf_150: ButterworthFilter::bandpass(
-                ILS_150HZ_BPF_LOW,
-                ILS_150HZ_BPF_HIGH,
-                audio_rate,
-                ILS_150HZ_BPF_ORDER,
-            ),
-            // Note: 900–1100 Hz Morse ident filtering is done with filtfilt_bandpass
-            // in decode_ident(), not with a stateful BPF here.
+            sample_rate,
+            channel: Some(channel),
+            ..Self::new_at_audio_rate(audio_rate)
         }
     }
 
     /// Create a demodulator that operates directly on audio-rate samples (e.g. from a WAV file).
     ///
-    /// Bypasses the I/Q decimation path: all filters are built at `audio_rate` directly,
-    /// and the pre-decimation lowpass is a trivial placeholder.
+    /// It has no channel filter: [`demodulate`](Self::demodulate) gives nothing, use
+    /// [`demodulate_audio`](Self::demodulate_audio).
     pub fn new_at_audio_rate(audio_rate: f64) -> Self {
         Self {
             sample_rate: audio_rate,
             audio_rate,
-            decim_factor: 1,
-            // Not used in the WAV path, but must be initialised
-            baseband_lpf: ButterworthFilter::lowpass(audio_rate / 2.0 * 0.9, audio_rate, 1),
-            bpf_90: ButterworthFilter::bandpass(
-                ILS_90HZ_BPF_LOW,
-                ILS_90HZ_BPF_HIGH,
-                audio_rate,
-                ILS_90HZ_BPF_ORDER,
-            ),
-            bpf_150: ButterworthFilter::bandpass(
-                ILS_150HZ_BPF_LOW,
-                ILS_150HZ_BPF_HIGH,
-                audio_rate,
-                ILS_150HZ_BPF_ORDER,
-            ),
+            channel: None,
+            tone_90: ToneDetector::new(ILS_90HZ_BPF_LOW, ILS_90HZ_BPF_HIGH, audio_rate),
+            tone_150: ToneDetector::new(ILS_150HZ_BPF_LOW, ILS_150HZ_BPF_HIGH, audio_rate),
         }
     }
 
@@ -391,63 +615,18 @@ impl IlsLocalizerDemodulator {
         self.decode_ident(audio)
     }
 
-    /// Pre-compute the full 1020 Hz Morse envelope for an entire WAV file.
-    ///
-    /// **Note**: This method is deprecated. For WAV file processing, prefer using
-    /// the `sources::wav` module which handles carrier removal, timestamp parsing,
-    /// and uses the shared DSP pipeline from the `sources::common` module.
-    ///
-    /// Because the Morse envelope lowpass (`filtfilt`) needs context on both
-    /// sides of each sample to work correctly (zero-phase filtering), processing
-    /// the entire file at once produces far better results than filtering
-    /// successive 15-second chunks.  Call this once during source initialisation
-    /// and slice the returned vector per-window during decoding.
-    ///
-    /// Returns a vector of the same length as `audio` containing the smoothed
-    /// 1020 Hz tone envelope at the WAV sample rate.
-    #[allow(dead_code)]
-    pub fn precompute_morse_envelope(&mut self, audio: &[f64]) -> Vec<f64> {
-        // Use IIR filtfilt bandpass instead of the FIR bpf_ident.
-        //
-        // The FIR bandpass (ButterworthFilter::bandpass) has only ~65 taps at
-        // 48 kHz; its transition bands are far too wide to isolate 1020 Hz, and
-        // the passband output is dominated by out-of-band noise.  The IIR
-        // filtfilt_bandpass has a Q = 1000/200 = 5, giving a sharp, narrow band
-        // centred on 1000 Hz that correctly extracts the 1020 Hz ident tone even
-        // at modest SNR.
-        let tone = filtfilt_bandpass(
-            audio,
-            ILS_MORSE_BPF_LOW,
-            ILS_MORSE_BPF_HIGH,
-            self.audio_rate,
-            ILS_MORSE_BPF_ORDER,
-        );
-        let analytic = hilbert_transform(&tone);
-        let env_raw = envelope(&analytic);
-        // The Morse envelope lowpass with stated 16 Hz cutoff.
-        // The cascaded-biquad filtfilt in this codebase with order=4 has an
-        // effective -3 dB at approximately 0.5 × stated cutoff (~8 Hz effective).
-        // This is aggressive enough to suppress the ~36 Hz Hilbert envelope ripple
-        // while still resolving individual 100 ms dots and 120 ms inter-element gaps.
-        // Processing the full file at once (rather than rolling chunks) avoids filtfilt edge artefacts.
-        filtfilt_lowpass(
-            &env_raw,
-            ILS_MORSE_ENV_LPF_CUTOFF,
-            self.audio_rate,
-            ILS_MORSE_ENV_LPF_ORDER,
-        )
-    }
-
     /// Demodulate a chunk of I/Q samples.
     ///
     /// Performs the full demodulation pipeline on I/Q samples:
-    /// frequency shift → baseband filtering → AM demodulation →
-    /// decimation → dual bandpass filtering → envelope extraction.
+    /// channel filtering → carrier search → synchronous AM detection →
+    /// envelopes of the two tones. The samples are demodulated by blocks of
+    /// 0.09 s: what is left of a chunk comes with the next one.
     ///
     /// # Arguments
     ///
     /// - `iq_samples`: Raw I/Q samples at the configured input sample rate
-    /// - `freq_offset`: Frequency shift to apply before baseband filtering (Hz)
+    /// - `freq_offset`: Nominal frequency of the localizer from the centre of the I/Q (Hz); its
+    ///   carrier is searched within 8 kHz
     ///
     /// # Returns
     ///
@@ -455,50 +634,23 @@ impl IlsLocalizerDemodulator {
     ///
     /// - `env_90`: Instantaneous envelope of the 90 Hz tone (Hilbert magnitude)
     /// - `env_150`: Instantaneous envelope of the 150 Hz tone (Hilbert magnitude)
-    /// - `audio_envelope`: Full AM envelope at audio rate (used for signal strength + ident)
+    /// - `audio_envelope`: AM audio with its carrier level, at audio rate (used for signal strength + ident)
     ///
-    /// Returns empty vectors if input is empty.
+    /// Returns empty vectors as long as no block is complete.
     pub fn demodulate(
         &mut self,
         iq_samples: &[Complex<f32>],
         freq_offset: f64,
     ) -> (Vec<f64>, Vec<f64>, Vec<f64>) {
-        if iq_samples.is_empty() {
-            return (Vec::new(), Vec::new(), Vec::new());
-        }
-
-        // 1. Frequency-shift the carrier to DC
-        let iq_shifted: Vec<Complex<f32>> = iq_samples
-            .iter()
-            .enumerate()
-            .map(|(i, &s)| {
-                let t = i as f64 / self.sample_rate;
-                let shift = Complex::new(
-                    (-2.0 * PI * freq_offset * t).cos() as f32,
-                    (-2.0 * PI * freq_offset * t).sin() as f32,
-                );
-                s * shift
-            })
-            .collect();
-
-        // 2. Lowpass filter to remove off-channel energy before decimation
-        let iq_filtered = self.baseband_lpf.filter_complex(&iq_shifted);
-
-        // 3. AM envelope detection: |IQ|
-        let am_envelope: Vec<f64> = iq_filtered.iter().map(|c| c.norm() as f64).collect();
-
-        // 4. Decimate to audio rate
-        let audio: Vec<f64> = am_envelope
-            .iter()
-            .step_by(self.decim_factor)
-            .copied()
-            .collect();
+        let audio = self.channel.as_mut().map_or_else(Vec::new, |channel| {
+            channel.process(iq_samples, freq_offset, self.sample_rate)
+        });
 
         if audio.is_empty() {
             return (Vec::new(), Vec::new(), Vec::new());
         }
 
-        // 5 & 6. Extract 90 Hz and 150 Hz tone envelopes
+        // Extract 90 Hz and 150 Hz tone envelopes
         let (env_90, env_150) = self.extract_tones_and_audio(&audio);
 
         (env_90, env_150, audio)
@@ -525,17 +677,7 @@ impl IlsLocalizerDemodulator {
             return (Vec::new(), Vec::new());
         }
 
-        // Extract 90 Hz tone envelope
-        let tone_90 = self.bpf_90.filter(audio);
-        let analytic_90 = hilbert_transform(&tone_90);
-        let env_90 = envelope(&analytic_90);
-
-        // Extract 150 Hz tone envelope
-        let tone_150 = self.bpf_150.filter(audio);
-        let analytic_150 = hilbert_transform(&tone_150);
-        let env_150 = envelope(&analytic_150);
-
-        (env_90, env_150)
+        (self.tone_90.envelope(audio), self.tone_150.envelope(audio))
     }
 
     /// Demodulate pre-decimated audio to extract ILS 90/150 Hz tone envelopes.
@@ -566,15 +708,7 @@ impl IlsLocalizerDemodulator {
 
     /// Decode the 1020 Hz Morse ident from audio-rate samples.
     ///
-    /// Applies a zero-phase IIR 900–1100 Hz bandpass (`filtfilt_bandpass`),
-    /// Hilbert envelope, and zero-phase lowpass, then delegates to
-    /// [`morse::decode_morse_ident`].
-    ///
-    /// Using `filtfilt_bandpass` (IIR, Q ≈ 5, 0 dB peak gain) instead of the
-    /// FIR `bpf_ident` is critical: the FIR filter has too few taps at 9 kHz to
-    /// adequately narrow the passband, so its output is dominated by out-of-band
-    /// noise.  The IIR filtfilt applies twice (forward + backward) but with the
-    /// corrected 0 dB normalisation, so the total gain stays near unity.
+    /// See [`ident_envelope`] and [`morse::decode_ils_ident`].
     pub fn decode_ident(
         &mut self,
         audio: &[f64],
@@ -583,89 +717,93 @@ impl IlsLocalizerDemodulator {
             return (None, Vec::new(), Vec::new());
         }
 
-        // IIR zero-phase bandpass: sharper and better-normalised than the FIR path.
-        let tone = filtfilt_bandpass(
-            audio,
-            ILS_MORSE_BPF_LOW,
-            ILS_MORSE_BPF_HIGH,
-            self.audio_rate,
-            ILS_MORSE_BPF_ORDER,
-        );
-        let analytic = hilbert_transform(&tone);
-        let env_raw = envelope(&analytic);
-
-        // LP cutoff with stated value; actual effective cutoff is ~0.5 × stated
-        // with cascaded-biquad filtfilt order=4.
-        let env = filtfilt_lowpass(
-            &env_raw,
-            ILS_MORSE_ENV_LPF_CUTOFF,
-            self.audio_rate,
-            ILS_MORSE_ENV_LPF_ORDER,
-        );
-
-        morse::decode_morse_ident(&env, self.audio_rate)
+        morse::decode_ils_ident(&ident_envelope(audio, self.audio_rate), self.audio_rate)
     }
 }
 
-/// Compute DDM from mean envelopes over a window.
+/// Envelope of the 1020 Hz ident tone: zero-phase 900–1100 Hz bandpass, then
+/// zero-phase lowpass of its magnitude.
 ///
-/// Returns `(ddm, mod_90_pct, mod_150_pct, signal_strength)`.
-/// Returns `None` if the window is empty or the sum is too small (noise floor).
-/// Compute ILS Difference in Depth of Modulation (DDM) from demodulated signals.
+/// Best computed at once over a whole recording, then sliced: the filters
+/// need context on both sides.
+pub fn ident_envelope(audio: &[f64], sample_rate: f64) -> Vec<f64> {
+    let tone = filtfilt_bandpass(
+        audio,
+        ILS_MORSE_BPF_LOW,
+        ILS_MORSE_BPF_HIGH,
+        sample_rate,
+        ILS_MORSE_BPF_ORDER,
+    );
+    filtfilt_lowpass(
+        &envelope(&hilbert_transform(&tone)),
+        ILS_MORSE_ENV_LPF_CUTOFF,
+        sample_rate,
+        ILS_MORSE_ENV_LPF_ORDER,
+    )
+}
+
+/// Compute the ILS Difference in Depth of Modulation (DDM), as ICAO defines
+/// it, from the envelopes of the tones and of the carrier over a window.
 ///
-/// Returns structured result containing DDM, modulation depths, and carrier strength,
-/// with proper error handling for edge cases.
+/// Fails if the window is empty, not finite, or without tones or carrier.
 pub fn compute_ddm(
     env_90: &[f64],
     env_150: &[f64],
     audio_envelope: &[f64],
 ) -> Result<IlsDdmResult> {
-    let n = env_90.len().min(env_150.len()).min(audio_envelope.len());
+    let (mean_90, mean_150, carrier) = mean_envelopes(env_90, env_150, audio_envelope)?;
+    if carrier <= MODULATION_DEPTH_MIN {
+        return Err(Error::DdmComputationFailed {
+            reason: "no carrier".to_string(),
+        });
+    }
+    Ok(IlsDdmResult::new(mean_90, mean_150, carrier, carrier))
+}
+
+/// Estimate the DDM from demodulated audio, which has lost its carrier: the
+/// two depths are scaled to their nominal sum,
+/// [`ILS_NOMINAL_MODULATION_SUM`].
+///
+/// The sign and the zero do not depend on this assumption, the scale does.
+/// `audio_level` is only used for the signal strength.
+pub fn estimate_ddm(env_90: &[f64], env_150: &[f64], audio_level: &[f64]) -> Result<IlsDdmResult> {
+    let (mean_90, mean_150, level) = mean_envelopes(env_90, env_150, audio_level)?;
+    let carrier = (mean_90 + mean_150) / ILS_NOMINAL_MODULATION_SUM;
+    Ok(IlsDdmResult::new(mean_90, mean_150, carrier, level))
+}
+
+/// Means of the three envelopes, once checked.
+fn mean_envelopes(env_90: &[f64], env_150: &[f64], audio: &[f64]) -> Result<(f64, f64, f64)> {
+    let n = env_90.len().min(env_150.len()).min(audio.len());
     if n == 0 {
         return Err(Error::EmptyInput);
     }
-
-    // Validate input signals don't contain NaN/Inf
-    if env_90[..n].iter().any(|&x| !x.is_finite())
-        || env_150[..n].iter().any(|&x| !x.is_finite())
-        || audio_envelope[..n].iter().any(|&x| !x.is_finite())
+    let [mean_90, mean_150, mean_audio] =
+        [env_90, env_150, audio].map(|x| x[..n].iter().sum::<f64>() / n as f64);
+    // A NaN or an infinity in the input ends up in its mean
+    if ![mean_90, mean_150, mean_audio]
+        .iter()
+        .all(|x| x.is_finite())
     {
         return Err(Error::NonFiniteSignal);
     }
-
-    let mean_90 = env_90[..n].iter().sum::<f64>() / n as f64;
-    let mean_150 = env_150[..n].iter().sum::<f64>() / n as f64;
-    let mean_env = audio_envelope[..n].iter().sum::<f64>() / n as f64;
-
-    let sum_90_150 = mean_90 + mean_150;
-    if sum_90_150 < ILS_DDM_SUM_MIN {
+    if mean_90 + mean_150 < ILS_DDM_SUM_MIN {
         return Err(Error::DdmComputationFailed {
             reason: "both 90 Hz and 150 Hz modulation depths are near zero".to_string(),
         });
     }
+    Ok((mean_90, mean_150, mean_audio))
+}
 
-    let ddm = (mean_90 - mean_150) / sum_90_150;
-
-    // For WAV files with pre-demodulated audio, the envelope values from
-    // filtfilt_bandpass may have a different scale than expected. Clamp modulation
-    // percentages to a reasonable range [0, 100].
-    let (mod_90_pct, mod_150_pct) = if mean_env > MODULATION_DEPTH_MIN {
-        let pct_90 = (mean_90 / mean_env * 100.0).min(100.0);
-        let pct_150 = (mean_150 / mean_env * 100.0).min(100.0);
-        (pct_90, pct_150)
-    } else {
-        (0.0, 0.0)
-    };
-
-    // Signal strength: normalised carrier level (clamp to 0..1)
-    let carrier_strength = (mean_env / ILS_CARRIER_NORMALIZATION).clamp(0.0, 1.0);
-
-    Ok(IlsDdmResult {
-        ddm,
-        mod_90_hz: mod_90_pct,
-        mod_150_hz: mod_150_pct,
-        carrier_strength,
-    })
+impl IlsDdmResult {
+    fn new(mean_90: f64, mean_150: f64, carrier: f64, level: f64) -> Self {
+        Self {
+            ddm: (mean_90 - mean_150) / carrier,
+            mod_90_hz: (mean_90 / carrier * 100.0).min(100.0),
+            mod_150_hz: (mean_150 / carrier * 100.0).min(100.0),
+            carrier_strength: (level / ILS_CARRIER_NORMALIZATION).clamp(0.0, 1.0),
+        }
+    }
 }
 
 // ── Internal DSP helpers ──────────────────────────────────────────────────────
@@ -688,17 +826,139 @@ impl IlsFrame {
             timestamp,
             frequency_mhz,
             ddm,
+            ddm_estimated: false,
             mod_90_pct,
             mod_150_pct,
             signal_strength,
             ident,
             morse_debug: None,
             side,
+            valid: true,
+            signal_quality: None,
         }
+    }
+
+    /// Attach the quality metrics: they decide whether the frame is valid.
+    pub fn with_quality(mut self, quality: IlsSignalQuality) -> Self {
+        self.valid = quality.is_valid();
+        if !self.valid {
+            self.side = IlsSide::Unknown;
+        }
+        self.signal_quality = Some(quality);
+        self
     }
 
     pub fn with_morse_debug(mut self, debug: Option<IlsMorseDebugInfo>) -> Self {
         self.morse_debug = debug;
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ddm_follows_icao() {
+        // Half scale: 24 % and 16.25 %, with a carrier of 0.2
+        let (env_90, env_150) = ([0.048; 100], [0.0325; 100]);
+        let exact = compute_ddm(&env_90, &env_150, &[0.2; 100]).unwrap();
+        assert!((exact.ddm - 0.0775).abs() < 1e-9, "{exact:?}");
+        assert!((exact.mod_90_hz - 24.0).abs() < 1e-9, "{exact:?}");
+        // Without carrier: from the nominal sum, 40 % instead of 40.25 %
+        let estimate = estimate_ddm(&env_90, &env_150, &[0.5; 100]).unwrap();
+        assert!((estimate.ddm - 0.0775 / 40.25 * 40.0).abs() < 1e-9);
+        assert!((estimate.mod_90_hz + estimate.mod_150_hz - 40.0).abs() < 1e-9);
+        // No carrier in I/Q
+        assert!(compute_ddm(&env_90, &env_150, &[0.0; 100]).is_err());
+    }
+
+    /// White noise, uniform, of unit power
+    fn noise(seed: u32) -> impl FnMut() -> f64 {
+        let mut state = seed;
+        move || {
+            state ^= state << 13;
+            state ^= state >> 17;
+            state ^= state << 5;
+            (f64::from(state) / f64::from(u32::MAX) - 0.5) * 12_f64.sqrt()
+        }
+    }
+
+    /// A localizer 5091 Hz below its frequency, or noise alone; its carrier
+    /// is `density` times the noise in 1 Hz.
+    fn received(localizer: bool, density: f64, seconds: usize, seed: u32) -> Vec<Complex<f32>> {
+        const RATE: usize = 240_000;
+        let mut random = noise(seed);
+        let sigma = 0.01 * (RATE as f64 / density / 2.0).sqrt();
+        (0..RATE * seconds)
+            .map(|i| {
+                let phase = |f: f64| 2.0 * PI * (f * i as f64 / RATE as f64).fract();
+                let am = 1.0 + 0.05 * phase(90.0).cos() + 0.27 * phase(150.0).cos();
+                let level = if localizer { 0.01 * am } else { 0.0 };
+                let z = Complex::from_polar(level, phase(-5_091.0));
+                Complex::new(
+                    (z.re + sigma * random()) as f32,
+                    (z.im + sigma * random()) as f32,
+                )
+            })
+            .collect()
+    }
+
+    /// Quality and DDM of each second, but the first
+    fn measures(iq: &[Complex<f32>]) -> Vec<(bool, f64)> {
+        let mut demodulator = IlsLocalizerDemodulator::new(240_000);
+        let (env_90, env_150, audio) = demodulator.demodulate(iq, 0.0);
+        let rate = demodulator.audio_rate();
+        let n = rate as usize;
+        (n..=audio.len() - n)
+            .step_by(n)
+            .map(|i| {
+                let w = i..i + n;
+                let (e90, e150, a) = (&env_90[w.clone()], &env_150[w.clone()], &audio[w]);
+                let quality = crate::decoders::compute_ils_quality(a, e90, e150, rate, Some(0.0));
+                (quality.is_valid(), compute_ddm(e90, e150, a).unwrap().ddm)
+            })
+            .collect()
+    }
+
+    #[test]
+    fn weak_carrier_off_its_frequency() {
+        // 33 dBHz: 3 dB below the noise of a 4 kHz channel
+        let measures = measures(&received(true, 2_000.0, 5, 1));
+        assert!(measures.len() >= 3);
+        for (valid, ddm) in &measures {
+            assert!(valid, "{measures:?}");
+            assert!((ddm + 0.22).abs() < 0.06, "{measures:?}");
+        }
+    }
+
+    #[test]
+    fn noise_is_not_a_localizer() {
+        let valid = (1..=4)
+            .flat_map(|seed| measures(&received(false, 2_000.0, 5, seed)))
+            .filter(|(valid, _)| *valid)
+            .count();
+        assert_eq!(valid, 0);
+    }
+
+    #[test]
+    fn chunks_do_not_break_the_carrier() {
+        // Off-tune carrier: its shift must go on from chunk to chunk
+        let carrier: Vec<Complex<f32>> = (0..1_800_000)
+            .map(|i| {
+                let phase = 2.0 * PI * 5_091.0 * f64::from(i) / 1.8e6;
+                Complex::new((0.1 * phase.cos()) as f32, (0.1 * phase.sin()) as f32)
+            })
+            .collect();
+        let whole = IlsLocalizerDemodulator::new(1_800_000).demodulate(&carrier, 5_091.0);
+        let mut demodulator = IlsLocalizerDemodulator::new(1_800_000);
+        let chunked: Vec<f64> = carrier
+            .chunks(100_200)
+            .flat_map(|chunk| demodulator.demodulate(chunk, 5_091.0).2)
+            .collect();
+        assert_eq!(whole.2.len(), chunked.len());
+        for (a, b) in whole.2.iter().zip(&chunked) {
+            assert!((a - b).abs() < 1e-5, "{a} {b}");
+        }
     }
 }

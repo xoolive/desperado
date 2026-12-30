@@ -129,6 +129,11 @@ pub struct VorObservation {
     pub snr_30hz_db: Option<f64>,
     pub snr_9960hz_db: Option<f64>,
     pub lock_quality: Option<f64>,
+    /// Power in the channel, and noise over the VOR's band, dBFS.
+    #[uniffi(default = None)]
+    pub level_dbfs: Option<f64>,
+    #[uniffi(default = None)]
+    pub noise_floor_dbfs: Option<f64>,
     /// The line `voracious` prints for it.
     pub json: String,
 }
@@ -148,6 +153,8 @@ impl From<&VorRadial> for VorObservation {
             snr_30hz_db: quality.map(|q| q.snr_30hz_db),
             snr_9960hz_db: quality.map(|q| q.snr_9960hz_db),
             lock_quality: quality.and_then(|q| number(&q.lock_quality)),
+            level_dbfs: quality.and_then(|q| q.level_dbfs),
+            noise_floor_dbfs: quality.and_then(|q| q.noise_floor_dbfs),
             json: serde_json::to_string(radial).unwrap_or_default(),
         }
     }

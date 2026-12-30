@@ -32,13 +32,6 @@ pub fn extract_ils_150hz_envelope(audio: &[f64]) -> Vec<f64> {
     envelope(&analytic)
 }
 
-/// Extract the 1020 Hz Morse ident envelope from ILS audio.
-pub fn extract_ils_morse_envelope(audio: &[f64]) -> Vec<f64> {
-    let filtered = filter_ils_1020hz_bandpass(audio);
-    let analytic = hilbert_transform(&filtered);
-    envelope(&analytic)
-}
-
 /// Apply the ILS 90 Hz bandpass filter (scipy-matched SOS).
 fn filter_ils_90hz_bandpass(audio: &[f64]) -> Vec<f64> {
     apply_sos_filtfilt(audio, SOS_ILS_90HZ_BANDPASS)
@@ -47,11 +40,6 @@ fn filter_ils_90hz_bandpass(audio: &[f64]) -> Vec<f64> {
 /// Apply the ILS 150 Hz bandpass filter (scipy-matched SOS).
 fn filter_ils_150hz_bandpass(audio: &[f64]) -> Vec<f64> {
     apply_sos_filtfilt(audio, SOS_ILS_150HZ_BANDPASS)
-}
-
-/// Apply the ILS 1020 Hz Morse bandpass filter.
-fn filter_ils_1020hz_bandpass(audio: &[f64]) -> Vec<f64> {
-    apply_sos_filtfilt(audio, SOS_ILS_1020HZ_BANDPASS)
 }
 
 /// Apply the ILS 5 Hz lowpass filter for DDM smoothing (scipy-matched SOS).
@@ -99,18 +87,6 @@ fn filter_vor_variable_subcarrier(audio: &[f64]) -> Vec<f64> {
 /// Apply the VOR reference subcarrier bandpass filter (9500–10500 Hz).
 fn filter_vor_reference_subcarrier(audio: &[f64]) -> Vec<f64> {
     apply_sos_filtfilt(audio, SOS_VOR_REF_SUBCARRIER)
-}
-
-/// Extract the VOR 1020 Hz Morse ident envelope.
-pub fn extract_vor_morse_envelope(audio: &[f64]) -> Vec<f64> {
-    let filtered = filter_vor_1020hz_bandpass(audio);
-    let analytic = hilbert_transform(&filtered);
-    envelope(&analytic)
-}
-
-/// Apply the VOR 1020 Hz Morse bandpass filter.
-fn filter_vor_1020hz_bandpass(audio: &[f64]) -> Vec<f64> {
-    apply_sos_filtfilt(audio, SOS_VOR_1020HZ_BANDPASS)
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
@@ -195,14 +171,6 @@ const SOS_ILS_150HZ_BANDPASS: &[(f64, f64, f64, f64, f64)] = &[
     (1.0, -2.0, 1.0, -1.9991526236920483, 0.9995146137013337),
 ];
 
-// 1020 Hz bandpass (980–1060 Hz, order 4)
-const SOS_ILS_1020HZ_BANDPASS: &[(f64, f64, f64, f64, f64)] = &[
-    (1.1359e-11, 2.2718e-11, 1.1359e-11, -1.9748, 0.9750),
-    (1.0, 2.0, 1.0, -1.9752, 0.9755),
-    (1.0, -2.0, 1.0, -1.9801, 0.9807),
-    (1.0, -2.0, 1.0, -1.9810, 0.9815),
-];
-
 // 5 Hz lowpass (order 2)
 const SOS_ILS_LOWPASS_5HZ: &[(f64, f64, f64, f64, f64)] = &[(
     1.070425185140689e-07,
@@ -253,14 +221,6 @@ const SOS_VOR_30HZ_LOWPASS: &[(f64, f64, f64, f64, f64)] = &[
     ),
     (1.0, 2.0, 1.0, -1.9788729735973551, 0.9790425229714413),
     (1.0, 1.0, 0.0, -1.9917721211944666, 0.9919427757645055),
-];
-
-// 1020 Hz bandpass (980–1060 Hz, order 4)
-const SOS_VOR_1020HZ_BANDPASS: &[(f64, f64, f64, f64, f64)] = &[
-    (1.1359e-11, 2.2718e-11, 1.1359e-11, -1.9748, 0.9750),
-    (1.0, 2.0, 1.0, -1.9752, 0.9755),
-    (1.0, -2.0, 1.0, -1.9801, 0.9807),
-    (1.0, -2.0, 1.0, -1.9810, 0.9815),
 ];
 
 #[cfg(test)]
