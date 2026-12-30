@@ -13,12 +13,12 @@ use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded, unbounded};
 use desperado::dsp::spectrum::SpectrumTap;
 use desperado::{DeviceConfig, Gain, IqAsyncSource, IqFormat, IqSource};
 use fmradio::FmReceiver;
-use fmradio::cdr::CdrCompanion;
+use fmradio::digital::DigitalCompanion;
 use futures::StreamExt;
 use num_complex::Complex;
 
 use crate::{
-    CdrReception, DabEnsemble, DabReception, DabSlide, GainSetting, RadioError, Rds,
+    DabEnsemble, DabReception, DabSlide, DigitalReception, GainSetting, RadioError, Rds,
     SessionListener, SourceSettings,
 };
 use dabradio::DabReceiver;
@@ -28,7 +28,7 @@ const RETUNE_SETTLE: f64 = 0.3;
 
 enum Command {
     Fm(Option<f64>),
-    CdrService(Option<u16>),
+    DigitalService(Option<u16>),
     Dab(Option<f64>, Sender<Result<(), String>>),
     DabService(Option<u32>),
     Stereo(bool),
@@ -108,10 +108,10 @@ impl RadioSession {
         self.send(Command::Fm(station_hz))
     }
 
-    /// FM: play this service of the station's digital signal (CDR, see
-    /// `on_cdr`) in place of the FM sound; None goes back to FM.
-    pub fn set_cdr_service(&self, service: Option<u16>) -> Result<(), RadioError> {
-        self.send(Command::CdrService(service))
+    /// FM: play this service of the station's digital signal (see
+    /// `on_digital`) in place of the FM sound; None goes back to FM.
+    pub fn set_digital_service(&self, service: Option<u16>) -> Result<(), RadioError> {
+        self.send(Command::DigitalService(service))
     }
 
     /// DAB: receive the ensemble on this channel (Hz, see `dab_channels`);
@@ -298,8 +298,8 @@ struct Worker {
     center_hz: f64,
     gain: Option<Gain>,
     fm: Option<FmReceiver>,
-    cdr: Option<CdrCompanion>,
-    last_cdr: Option<CdrReception>,
+    digital: Option<DigitalCompanion>,
+    last_digital: Option<DigitalReception>,
     dab: Option<DabReceiver>,
     stereo: bool,
     spectrum: Option<SpectrumTap>,
@@ -323,8 +323,8 @@ impl Worker {
             feed,
             gain: None,
             fm: None,
-            cdr: None,
-            last_cdr: None,
+            digital: None,
+            last_digital: None,
             dab: None,
             stereo: true,
             spectrum: None,
@@ -464,10 +464,10 @@ impl Worker {
                 continue;
             }
             let mut level = None;
-            let digital = self.cdr.as_mut().map(|cdr| cdr.process(&chunk));
+            let digital = self.digital.as_mut().map(|digital| digital.process(&chunk));
             let digital = digital.unwrap_or_default();
-            if digital.absent && self.last_cdr.take().is_some() {
-                listener.on_cdr(None);
+            if digital.absent && self.last_digital.take().is_some() {
+                listener.on_digital(None);
             }
             if let Some(fm) = self.fm.as_mut() {
                 let out = fm.process(&chunk);
@@ -509,12 +509,13 @@ impl Worker {
                 self.last_status = Instant::now();
                 listener.on_status(level.unwrap_or(-120.0), time, self.position());
                 if let Some(fm) = self.fm.as_ref()
-                    && let Some(cdr) = self.cdr.as_ref().and_then(CdrCompanion::reception)
-                    && let cdr = CdrReception::new(fm.station_hz(), cdr)
-                    && self.last_cdr.as_ref() != Some(&cdr)
+                    && let Some(digital) =
+                        self.digital.as_ref().and_then(DigitalCompanion::reception)
+                    && let digital = DigitalReception::new(fm.station_hz(), digital)
+                    && self.last_digital.as_ref() != Some(&digital)
                 {
-                    self.last_cdr = Some(cdr.clone());
-                    listener.on_cdr(Some(cdr));
+                    self.last_digital = Some(digital.clone());
+                    listener.on_digital(Some(digital));
                 }
                 if let Some(dab) = self.dab.as_ref() {
                     let quality = dab.quality();
@@ -537,13 +538,13 @@ impl Worker {
                     fm.stereo_enabled = self.stereo;
                     fm
                 });
-                self.cdr =
-                    station.and_then(|hz| CdrCompanion::new(self.sample_rate, self.center_hz, hz));
-                self.last_cdr = None;
+                self.digital = station
+                    .and_then(|hz| DigitalCompanion::new(self.sample_rate, self.center_hz, hz));
+                self.last_digital = None;
             }
-            Command::CdrService(service) => {
-                if let Some(cdr) = self.cdr.as_mut() {
-                    cdr.select_service(service);
+            Command::DigitalService(service) => {
+                if let Some(digital) = self.digital.as_mut() {
+                    digital.select_service(service);
                 }
             }
             Command::Dab(channel, reply) => {
@@ -866,12 +867,13 @@ impl Worker {
             fm.stereo_enabled = self.stereo;
             self.fm = Some(fm);
             self.last_rds = None;
-            let service = self.cdr.as_ref().and_then(CdrCompanion::service);
-            self.cdr =
-                CdrCompanion::new(self.sample_rate, self.center_hz, station).map(|mut cdr| {
-                    cdr.select_service(service);
-                    cdr
-                });
+            let service = self.digital.as_ref().and_then(DigitalCompanion::service);
+            self.digital = DigitalCompanion::new(self.sample_rate, self.center_hz, station).map(
+                |mut digital| {
+                    digital.select_service(service);
+                    digital
+                },
+            );
         }
     }
 

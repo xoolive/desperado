@@ -2,58 +2,15 @@
 //!
 //! Soft values are positive for a 0 bit.
 
+pub(crate) use crate::digital::fec::pack;
+use crate::digital::fec::{self, Ends};
+
 /// Generators of the rate 1/4, constraint length 7 convolutional code.
 pub const GENERATORS: [u8; 4] = [0o133, 0o171, 0o145, 0o133];
 
-/// Decodes a terminated (zero start and end) convolutional codeword. The six
-/// tail bits are part of the result.
+/// Decodes a terminated convolutional codeword, with its six tail bits.
 pub fn viterbi(soft: &[f32]) -> Vec<bool> {
-    // The state holds the last six bits, the newest on top.
-    let previous = |state: usize, branch: usize| ((state << 1) & 63) | branch;
-    let mut signs = [[[0.0f32; 4]; 2]; 64];
-    for (state, branches) in signs.iter_mut().enumerate() {
-        for (branch, outputs) in branches.iter_mut().enumerate() {
-            let word = ((state >> 5) << 6 | previous(state, branch)) as u8;
-            for (sign, generator) in outputs.iter_mut().zip(GENERATORS) {
-                *sign = if (word & generator).count_ones().is_multiple_of(2) {
-                    1.0
-                } else {
-                    -1.0
-                };
-            }
-        }
-    }
-    let mut metric = [-1e9f32; 64];
-    metric[0] = 0.0;
-    let mut decisions = Vec::with_capacity(soft.len() / 4);
-    for step in soft.as_chunks::<4>().0 {
-        let mut next = [0.0f32; 64];
-        let mut decision = 0u64;
-        for state in 0..64 {
-            let score = |branch: usize| {
-                metric[previous(state, branch)]
-                    + signs[state][branch]
-                        .iter()
-                        .zip(step)
-                        .map(|(s, x)| s * x)
-                        .sum::<f32>()
-            };
-            let (zero, one) = (score(0), score(1));
-            if one > zero {
-                decision |= 1 << state;
-            }
-            next[state] = zero.max(one);
-        }
-        decisions.push(decision);
-        metric = next;
-    }
-    let mut bits = vec![false; decisions.len()];
-    let mut state = 0;
-    for (bit, decision) in bits.iter_mut().zip(&decisions).rev() {
-        *bit = state >> 5 == 1;
-        state = previous(state, (decision >> state & 1) as usize);
-    }
-    bits
+    fec::viterbi(GENERATORS, soft, Ends::Zero)
 }
 
 /// The interleaver of GY/T 268.1: transmitted item `i` is item `result[i]`.
@@ -89,19 +46,6 @@ pub fn scrambler() -> impl Iterator<Item = bool> {
     })
 }
 
-pub fn pack(bits: impl IntoIterator<Item = bool>) -> Vec<u8> {
-    let mut bytes = Vec::new();
-    for (i, bit) in bits.into_iter().enumerate() {
-        if i % 8 == 0 {
-            bytes.push(0);
-        }
-        if let Some(last) = bytes.last_mut() {
-            *last |= u8::from(bit) << (7 - i % 8);
-        }
-    }
-    bytes
-}
-
 /// CRC-6 of the system information.
 pub fn crc6(bits: &[bool]) -> u8 {
     bits.iter().fold(0x3F, |crc, &bit| {
@@ -110,13 +54,9 @@ pub fn crc6(bits: &[bool]) -> u8 {
     })
 }
 
-/// CRC-8 of the audio data blocks (polynomial 0x31).
+/// CRC-8 of the audio data blocks.
 pub fn crc8(data: &[u8]) -> u8 {
-    !data.iter().fold(0xFF, |crc, &byte| {
-        (0..8).fold(crc ^ byte, |c, _| {
-            if c & 0x80 != 0 { c << 1 ^ 0x31 } else { c << 1 }
-        })
-    })
+    !fec::crc8(data)
 }
 
 /// CRC-32 of the multiplex and service tables (as in bzip2).

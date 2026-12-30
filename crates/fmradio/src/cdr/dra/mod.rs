@@ -13,11 +13,11 @@ mod tables;
 use std::fmt;
 
 use self::core::{Channel, FRAME, Header};
-use super::sbr::bits::BitReader;
-use super::sbr::raw_data_block::IdSynEle;
-use super::sbr::sbr_decoder::SbrDecoder;
-use super::sbr::sbr_extension::SbrExtensionData;
-use super::sbr::sbr_header::SbrHeader;
+use crate::codec::bits::BitReader;
+use crate::codec::raw_data_block::IdSynEle;
+use crate::codec::sbr_decoder::SbrDecoder;
+use crate::codec::sbr_extension::SbrExtensionData;
+use crate::codec::sbr_header::SbrHeader;
 
 /// Why a unit gave no sound.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

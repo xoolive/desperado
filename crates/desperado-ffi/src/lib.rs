@@ -280,13 +280,34 @@ pub struct DabSlide {
     pub name: Option<String>,
 }
 
-/// China Digital Radio (CDR), the digital sidebands of an FM station.
+/// The digital radio next to an FM station, in its channel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum DigitalSystem {
+    /// China Digital Radio.
+    Cdr,
+    HdRadio,
+}
+
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
-pub struct CdrReception {
+pub struct DigitalService {
+    pub id: u16,
+    /// How to call it: `701` (CDR), `HD1` (HD Radio).
+    pub name: String,
+    /// The station's own name for it, when broadcast (HD Radio only).
+    pub label: Option<String>,
+    /// What is on air, when broadcast (HD Radio only).
+    pub title: Option<String>,
+    pub artist: Option<String>,
+}
+
+/// The digital services next to an FM station, and how they are received.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct DigitalReception {
     pub station_hz: f64,
-    /// Their identifiers: no names are broadcast.
-    pub services: Vec<u16>,
-    /// Modulation error ratio, dB: 8 or so are needed for the sound.
+    pub system: DigitalSystem,
+    pub services: Vec<DigitalService>,
+    /// Modulation error ratio, dB: about 8 for CDR and 4 for HD Radio are
+    /// needed for the sound.
     pub mer_db: f32,
     /// The services' data decoded lately, 0–1; None before the first.
     pub audio: Option<f32>,
@@ -295,11 +316,25 @@ pub struct CdrReception {
     pub playing: Option<u16>,
 }
 
-impl CdrReception {
-    pub(crate) fn new(station_hz: f64, reception: fmradio::cdr::CdrReception) -> Self {
+impl DigitalReception {
+    pub(crate) fn new(station_hz: f64, reception: fmradio::digital::DigitalReception) -> Self {
+        let services = reception
+            .services
+            .into_iter()
+            .map(|service| DigitalService {
+                id: service.id,
+                name: reception.system.service_name(service.id),
+                label: service.label,
+                title: service.title,
+                artist: service.artist,
+            });
         Self {
             station_hz,
-            services: reception.services,
+            system: match reception.system {
+                fmradio::digital::DigitalSystem::Cdr => DigitalSystem::Cdr,
+                fmradio::digital::DigitalSystem::Hd => DigitalSystem::HdRadio,
+            },
+            services: services.collect(),
             mer_db: reception.mer_db,
             audio: reception.audio,
             playing: reception.playing,
@@ -360,7 +395,7 @@ pub trait SessionListener: Send + Sync {
     fn on_rds(&self, rds: Rds);
     /// FM: the digital services next to the station changed (or their
     /// reception); None when there is no such signal.
-    fn on_cdr(&self, reception: Option<CdrReception>);
+    fn on_digital(&self, reception: Option<DigitalReception>);
     /// DAB: the ensemble changed (label, services).
     fn on_ensemble(&self, ensemble: DabEnsemble);
     /// DAB: the reception's quality (with the status).
