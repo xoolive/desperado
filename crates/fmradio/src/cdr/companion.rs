@@ -221,7 +221,9 @@ mod tests {
         let mut silent = Vec::new();
         for step in 0..100 {
             if step % 13 == 0 && step < 60 {
-                companion.queue.extend([[0.5; 2]; 13 * 2400]);
+                companion
+                    .queue
+                    .extend(std::iter::repeat_n([0.5; 2], 13 * 2400));
             }
             match companion.play(0.05) {
                 Some(audio) => {
