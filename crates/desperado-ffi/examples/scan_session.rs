@@ -9,6 +9,7 @@ struct Printer(mpsc::Sender<()>);
 impl SessionListener for Printer {
     fn on_audio(&self, _: Vec<f32>) {}
     fn on_rds(&self, _: Rds) {}
+    fn on_cdr(&self, _: Option<CdrReception>) {}
     fn on_ensemble(&self, _: DabEnsemble) {}
     fn on_reception(&self, _: DabReception) {}
     fn on_dls(&self, _: String) {}

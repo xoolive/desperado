@@ -8,6 +8,7 @@
 //! (station, gain, tuning, sample rate); everything comes back through a
 //! [`SessionListener`] the application implements.
 
+mod cdr;
 mod dab_scan;
 mod scan;
 mod session;
@@ -280,6 +281,21 @@ pub struct DabSlide {
     pub name: Option<String>,
 }
 
+/// China Digital Radio (CDR), the digital sidebands of an FM station.
+#[derive(Debug, Clone, PartialEq, uniffi::Record)]
+pub struct CdrReception {
+    pub station_hz: f64,
+    /// Their identifiers: no names are broadcast.
+    pub services: Vec<u16>,
+    /// Modulation error ratio, dB: 8 or so are needed for the sound.
+    pub mer_db: f32,
+    /// The services' data decoded lately, 0–1; None before the first.
+    pub audio: Option<f32>,
+    /// The service heard in place of FM. FM stays until the service chosen
+    /// has sound, and comes back when it has none.
+    pub playing: Option<u16>,
+}
+
 /// The FM band to scan, which depends on the country.
 #[derive(Debug, Clone, Copy, uniffi::Record)]
 pub struct FmScanBand {
@@ -331,6 +347,9 @@ pub trait SessionListener: Send + Sync {
     fn on_audio(&self, samples: Vec<f32>);
     /// RDS changed.
     fn on_rds(&self, rds: Rds);
+    /// FM: the digital services next to the station changed (or their
+    /// reception); None when there is no such signal.
+    fn on_cdr(&self, reception: Option<CdrReception>);
     /// DAB: the ensemble changed (label, services).
     fn on_ensemble(&self, ensemble: DabEnsemble);
     /// DAB: the reception's quality (with the status).

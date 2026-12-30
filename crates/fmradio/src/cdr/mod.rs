@@ -19,7 +19,7 @@
 //! ([`CdrInfo::guide_or_data`]) but not decoded.
 //!
 //! The units are DRA audio (GB/T 22726) with its DRA+ extension: one
-//! [`DraDecoder`] per service turns them into sound.
+//! [`CdrSound`] per service turns them into sound.
 
 mod dra;
 mod fec;
@@ -28,9 +28,11 @@ mod multiplex;
 mod ofdm;
 mod receiver;
 mod sbr;
+mod sound;
 #[cfg(test)]
 mod tests;
 
 pub use dra::{DraDecoder, DraError, DraInfo};
 pub use multiplex::CdrNetwork;
 pub use receiver::{CdrConfiguration, CdrInfo, CdrReceiver, CdrUnit};
+pub use sound::CdrSound;

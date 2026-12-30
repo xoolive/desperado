@@ -16,9 +16,10 @@ use fmradio::FmReceiver;
 use futures::StreamExt;
 use num_complex::Complex;
 
+use crate::cdr::Cdr;
 use crate::{
-    DabEnsemble, DabReception, DabSlide, GainSetting, RadioError, Rds, SessionListener,
-    SourceSettings,
+    CdrReception, DabEnsemble, DabReception, DabSlide, GainSetting, RadioError, Rds,
+    SessionListener, SourceSettings,
 };
 use dabradio::DabReceiver;
 
@@ -27,6 +28,7 @@ const RETUNE_SETTLE: f64 = 0.3;
 
 enum Command {
     Fm(Option<f64>),
+    CdrService(Option<u16>),
     Dab(Option<f64>, Sender<Result<(), String>>),
     DabService(Option<u32>),
     Stereo(bool),
@@ -104,6 +106,12 @@ impl RadioSession {
     /// FM: receive this station (Hz); None stops decoding.
     pub fn set_fm_station(&self, station_hz: Option<f64>) -> Result<(), RadioError> {
         self.send(Command::Fm(station_hz))
+    }
+
+    /// FM: play this service of the station's digital signal (CDR, see
+    /// `on_cdr`) in place of the FM sound; None goes back to FM.
+    pub fn set_cdr_service(&self, service: Option<u16>) -> Result<(), RadioError> {
+        self.send(Command::CdrService(service))
     }
 
     /// DAB: receive the ensemble on this channel (Hz, see `dab_channels`);
@@ -290,6 +298,8 @@ struct Worker {
     center_hz: f64,
     gain: Option<Gain>,
     fm: Option<FmReceiver>,
+    cdr: Option<Cdr>,
+    last_cdr: Option<CdrReception>,
     dab: Option<DabReceiver>,
     stereo: bool,
     spectrum: Option<SpectrumTap>,
@@ -313,6 +323,8 @@ impl Worker {
             feed,
             gain: None,
             fm: None,
+            cdr: None,
+            last_cdr: None,
             dab: None,
             stereo: true,
             spectrum: None,
@@ -452,11 +464,17 @@ impl Worker {
                 continue;
             }
             let mut level = None;
+            let digital = self.cdr.as_mut().map(|cdr| cdr.process(&chunk));
+            let digital = digital.unwrap_or_default();
+            if digital.absent && self.last_cdr.take().is_some() {
+                listener.on_cdr(None);
+            }
             if let Some(fm) = self.fm.as_mut() {
                 let out = fm.process(&chunk);
                 level = Some(out.level_dbfs);
-                if !out.audio.is_empty() {
-                    listener.on_audio(out.audio);
+                let audio = digital.audio.unwrap_or(out.audio);
+                if !audio.is_empty() {
+                    listener.on_audio(audio);
                 }
                 if let Some(rds) = out.rds
                     && self.last_rds.as_ref() != Some(&rds)
@@ -490,6 +508,12 @@ impl Worker {
             if self.last_status.elapsed() >= Duration::from_millis(100) {
                 self.last_status = Instant::now();
                 listener.on_status(level.unwrap_or(-120.0), time, self.position());
+                if let Some(cdr) = self.cdr.as_ref().and_then(Cdr::reception)
+                    && self.last_cdr.as_ref() != Some(&cdr)
+                {
+                    self.last_cdr = Some(cdr.clone());
+                    listener.on_cdr(Some(cdr));
+                }
                 if let Some(dab) = self.dab.as_ref() {
                     let quality = dab.quality();
                     listener.on_reception(DabReception {
@@ -511,6 +535,13 @@ impl Worker {
                     fm.stereo_enabled = self.stereo;
                     fm
                 });
+                self.cdr = station.and_then(|hz| Cdr::new(self.sample_rate, self.center_hz, hz));
+                self.last_cdr = None;
+            }
+            Command::CdrService(service) => {
+                if let Some(cdr) = self.cdr.as_mut() {
+                    cdr.select_service(service);
+                }
             }
             Command::Dab(channel, reply) => {
                 let result = match channel {
@@ -832,6 +863,11 @@ impl Worker {
             fm.stereo_enabled = self.stereo;
             self.fm = Some(fm);
             self.last_rds = None;
+            let service = self.cdr.as_ref().and_then(Cdr::service);
+            self.cdr = Cdr::new(self.sample_rate, self.center_hz, station).map(|mut cdr| {
+                cdr.select_service(service);
+                cdr
+            });
         }
     }
 

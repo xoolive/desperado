@@ -42,7 +42,7 @@
 
 use crossbeam::channel;
 use desperado::wav::{WavFormat, WavWriter};
-use fmradio::cdr::{CdrReceiver, CdrUnit, DraDecoder};
+use fmradio::cdr::{CdrReceiver, CdrSound, CdrUnit};
 use fmradio::{FmReceiver, RdsInfo};
 use futures::StreamExt;
 use ratatui::style::{Color, Modifier, Style};
@@ -1037,23 +1037,16 @@ struct CdrFiles {
     dra: BufWriter<File>,
     /// Created with the first sound, which gives its rate.
     wav: Option<WavWriter>,
-    decoder: DraDecoder,
-    last_time: Option<u32>,
+    sound: CdrSound,
 }
 
 impl CdrFiles {
-    /// Duration of a unit, in 1/22500 s.
-    const UNIT: u32 = 960;
-    /// Longest gap filled, in units (2 s).
-    const LONGEST_GAP: u32 = 47;
-
     fn create(path: String) -> std::io::Result<Self> {
         Ok(Self {
             dra: BufWriter::new(File::create(format!("{path}.dra"))?),
             path,
             wav: None,
-            decoder: DraDecoder::new(),
-            last_time: None,
+            sound: CdrSound::new(),
         })
     }
 
@@ -1061,21 +1054,13 @@ impl CdrFiles {
     /// the last one, so that the time is kept).
     fn write(&mut self, unit: &CdrUnit) -> std::io::Result<Vec<f32>> {
         self.dra.write_all(&unit.data)?;
-        let last = self.last_time.replace(unit.time);
-        let elapsed = last.map_or(1, |last| unit.time.wrapping_sub(last) / Self::UNIT);
-        let mut sound = Vec::new();
-        if elapsed <= Self::LONGEST_GAP {
-            for _ in 1..elapsed {
-                sound.extend(self.decoder.conceal());
-            }
-        }
-        sound.extend(self.decoder.decode(&unit.data).unwrap_or_else(|error| {
+        let (sound, error) = self.sound.decode(unit);
+        if let Some(error) = error {
             warn!("CDR {}: {error}", self.path);
-            self.decoder.conceal()
-        }));
+        }
         let samples = sound.into_flattened();
         if self.wav.is_none()
-            && let Some(rate) = self.decoder.sample_rate()
+            && let Some(rate) = self.sound.sample_rate()
         {
             let path = format!("{}.wav", self.path);
             self.wav = Some(WavWriter::create(path, rate, 2, WavFormat::Pcm16)?);
@@ -1088,7 +1073,7 @@ impl CdrFiles {
 
     fn finish(mut self) -> std::io::Result<()> {
         self.dra.flush()?;
-        let info = self.decoder.info();
+        let info = self.sound.info();
         println!(
             "{}.dra, .wav: {} units, {} decoded, {} with DRA+",
             self.path, info.units, info.cores_valid, info.extensions_valid
