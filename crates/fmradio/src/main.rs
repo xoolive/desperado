@@ -318,7 +318,8 @@ fn spawn_inline_tui(
         let mut terminal = match Terminal::with_options(
             backend,
             TerminalOptions {
-                viewport: Viewport::Inline(17),
+                // The statistics, two lines of digital services, the keys.
+                viewport: Viewport::Inline(18),
             },
         ) {
             Ok(t) => t,
