@@ -20,7 +20,7 @@ desperado/
 │   └── voracious-ffi/        # Swift bindings (UniFFI) for VOR reception, not published
 ├── analysis/                 # Analysis documents and refactoring recommendations (git-ignored)
 ├── plan.md                   # Development roadmap and milestone tracking (git-ignored)
-├── CHANGELOG.md
+├── changelog.md
 ├── agents.md                 # This file - agent development guidelines
 ├── lessons_learned.md        # Project history, mistakes, and best practices (git-ignored)
 └── readme.md
@@ -250,7 +250,7 @@ Published automatically to https://docs.rs/desperado
 - **Never commit without explicit user approval**
 - If the user gives you approval for one commit, do not commit again later without explicit user approval.
 - Always ask for confirmation before creating commits
-- **Never commit .md files** - Markdown files are documentation and planning artifacts. They should be updated separately as needed, not bundled with code commits. The exception is `agents.md`, which is committed.
+- **Never commit .md files** - Markdown files are documentation and planning artifacts. They should be updated separately as needed, not bundled with code commits. The exceptions are `agents.md` and `changelog.md`, which are committed.
 - If fixing a GitHub issue, create a dedicated branch and PR
 
 **Commit message format:**
