@@ -34,13 +34,21 @@
 //! ```bash
 //! fmradio samples.iq -c 105.1M --format cu8
 //! ```
+//!
+//! ## China Digital Radio (compressed audio of each service)
+//! ```bash
+//! fmradio gqrx_20260728_230507_106100000_1024000_fc.raw.zst --cdr out
+//! ```
 
 use crossbeam::channel;
 use desperado::wav::{WavFormat, WavWriter};
+use fmradio::cdr::{CdrReceiver, CdrUnit};
 use fmradio::{FmReceiver, RdsInfo};
 use futures::StreamExt;
 use ratatui::style::{Color, Modifier, Style};
-use std::io::{Write, stderr};
+use std::collections::{BTreeMap, btree_map::Entry};
+use std::fs::File;
+use std::io::{BufWriter, Write, stderr};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -131,6 +139,11 @@ struct Args {
     /// Write demodulated audio to a 48 kHz 16-bit WAV file.
     #[arg(long)]
     wav: Option<std::path::PathBuf>,
+
+    /// Receive China Digital Radio (CDR) instead of FM: write the compressed
+    /// DRA audio of each service to PREFIX-<service>.dra. No sound is played.
+    #[arg(long, value_name = "PREFIX", conflicts_with_all = ["afc", "mono", "tui", "raw_out", "resample_out", "wav"])]
+    cdr: Option<String>,
 }
 
 impl Args {
@@ -578,6 +591,16 @@ async fn main() -> desperado::Result<()> {
     )
     .await?;
 
+    if let Some(prefix) = &args.cdr {
+        let result = run_cdr(&mut iq_source, &args, prefix).await;
+        if is_device_uri(&args.source)
+            && let Err(error) = iq_source.stop().await
+        {
+            warn!(%error, "Unable to stop IQ source cleanly");
+        }
+        return result;
+    }
+
     let initial_stereo = !args.mono;
     let stereo_enabled = Arc::new(AtomicBool::new(initial_stereo));
     let (adjust_tx, mut adjust_rx) = tokio::sync::mpsc::unbounded_channel::<RtlSdrMessage>();
@@ -1004,6 +1027,99 @@ async fn run(
     Ok(())
 }
 
+/// `--cdr`: the compressed audio of each service to its own file, until the
+/// end of the recording or Ctrl-C, then a summary.
+async fn run_cdr(
+    iq_source: &mut IqAsyncSource,
+    args: &Args,
+    prefix: &str,
+) -> desperado::Result<()> {
+    let station_hz = args.center_freq_hz();
+    let tuning_hz = tuning_freq_from_center(station_hz, args.offset_freq_hz());
+    let mut receiver = CdrReceiver::new(
+        args.sample_rate_hz(),
+        f64::from(tuning_hz),
+        f64::from(station_hz),
+    )
+    .map_err(std::io::Error::other)?;
+    let running = Arc::new(AtomicBool::new(true));
+    let stop = running.clone();
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            stop.store(false, Ordering::Relaxed);
+        }
+    });
+
+    let mut files = BTreeMap::new();
+    let mut save = |units: Vec<CdrUnit>| -> std::io::Result<()> {
+        for unit in units {
+            // Until its identifier is known, a service goes by its rank.
+            let name = unit
+                .service_id
+                .map_or_else(|| format!("rank{}", unit.service), |id| id.to_string());
+            let (file, count) = match files.entry(name) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let path = format!("{prefix}-{}.dra", entry.key());
+                    info!("CDR service {}: writing {path}", entry.key());
+                    entry.insert((BufWriter::new(File::create(path)?), 0u32))
+                }
+            };
+            file.write_all(&unit.data)?;
+            *count += 1;
+        }
+        Ok(())
+    };
+    while let Some(chunk) = next_while_running(iq_source, &running).await {
+        let chunk = chunk.map_err(|e| std::io::Error::other(format!("{e}")))?;
+        save(receiver.process(&chunk))?;
+    }
+    save(receiver.finish())?;
+
+    let info = receiver.info();
+    if info.subframes == 0 {
+        println!("No CDR signal");
+        return Ok(());
+    }
+    println!(
+        "CDR: offset {:+.0} Hz, MER {:.1} dB, system information {}/{}",
+        info.offset_hz, info.mer_db, info.subframes_valid, info.subframes
+    );
+    if let Some(configuration) = info.configuration.filter(|c| !c.is_supported()) {
+        println!("Unsupported configuration: {configuration:?}");
+    }
+    println!(
+        "Frames {}, service descriptions {}, multiplexes {}, LDPC codewords {}/{}",
+        info.frames,
+        info.descriptions_valid,
+        info.multiplexes_valid,
+        info.codewords_valid,
+        info.codewords
+    );
+    if let Some(network) = &info.network {
+        let frequencies: Vec<String> = network
+            .frequencies_hz
+            .iter()
+            .map(|&f| format!("{} MHz", f as f64 / 1e6))
+            .collect();
+        println!(
+            "Network: {:?}, {}, {}",
+            network.name,
+            network.country,
+            frequencies.join(", ")
+        );
+    }
+    println!("Services: {:?}", info.services);
+    if info.guide_or_data {
+        println!("A service guide or data is present (not decoded)");
+    }
+    for (name, (mut file, count)) in files {
+        file.flush()?;
+        println!("{prefix}-{name}.dra: {count} units");
+    }
+    Ok(())
+}
+
 /// `--raw-out`: the multiplex to stdout as signed 16-bit PCM (for redsea),
 /// resampled if asked.
 struct RawOut {
@@ -1156,6 +1272,7 @@ mod tests {
             raw_out: false,
             resample_out: None,
             wav: None,
+            cdr: None,
         }
     }
 

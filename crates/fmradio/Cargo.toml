@@ -22,6 +22,7 @@ path = "src/lib.rs"
 [dependencies]
 num-complex = "0.4"
 rubato = "5.0.0"
+rustfft = "6.4"
 crossbeam-channel = "0.5"
 tinyaudio = "0.1"
 tracing = "0.1"
