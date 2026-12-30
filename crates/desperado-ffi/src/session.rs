@@ -13,10 +13,10 @@ use crossbeam_channel::{Receiver, Sender, TryRecvError, bounded, unbounded};
 use desperado::dsp::spectrum::SpectrumTap;
 use desperado::{DeviceConfig, Gain, IqAsyncSource, IqFormat, IqSource};
 use fmradio::FmReceiver;
+use fmradio::cdr::CdrCompanion;
 use futures::StreamExt;
 use num_complex::Complex;
 
-use crate::cdr::Cdr;
 use crate::{
     CdrReception, DabEnsemble, DabReception, DabSlide, GainSetting, RadioError, Rds,
     SessionListener, SourceSettings,
@@ -298,7 +298,7 @@ struct Worker {
     center_hz: f64,
     gain: Option<Gain>,
     fm: Option<FmReceiver>,
-    cdr: Option<Cdr>,
+    cdr: Option<CdrCompanion>,
     last_cdr: Option<CdrReception>,
     dab: Option<DabReceiver>,
     stereo: bool,
@@ -508,7 +508,9 @@ impl Worker {
             if self.last_status.elapsed() >= Duration::from_millis(100) {
                 self.last_status = Instant::now();
                 listener.on_status(level.unwrap_or(-120.0), time, self.position());
-                if let Some(cdr) = self.cdr.as_ref().and_then(Cdr::reception)
+                if let Some(fm) = self.fm.as_ref()
+                    && let Some(cdr) = self.cdr.as_ref().and_then(CdrCompanion::reception)
+                    && let cdr = CdrReception::new(fm.station_hz(), cdr)
                     && self.last_cdr.as_ref() != Some(&cdr)
                 {
                     self.last_cdr = Some(cdr.clone());
@@ -535,7 +537,8 @@ impl Worker {
                     fm.stereo_enabled = self.stereo;
                     fm
                 });
-                self.cdr = station.and_then(|hz| Cdr::new(self.sample_rate, self.center_hz, hz));
+                self.cdr =
+                    station.and_then(|hz| CdrCompanion::new(self.sample_rate, self.center_hz, hz));
                 self.last_cdr = None;
             }
             Command::CdrService(service) => {
@@ -863,11 +866,12 @@ impl Worker {
             fm.stereo_enabled = self.stereo;
             self.fm = Some(fm);
             self.last_rds = None;
-            let service = self.cdr.as_ref().and_then(Cdr::service);
-            self.cdr = Cdr::new(self.sample_rate, self.center_hz, station).map(|mut cdr| {
-                cdr.select_service(service);
-                cdr
-            });
+            let service = self.cdr.as_ref().and_then(CdrCompanion::service);
+            self.cdr =
+                CdrCompanion::new(self.sample_rate, self.center_hz, station).map(|mut cdr| {
+                    cdr.select_service(service);
+                    cdr
+                });
         }
     }
 

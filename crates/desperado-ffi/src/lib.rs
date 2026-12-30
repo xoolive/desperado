@@ -8,7 +8,6 @@
 //! (station, gain, tuning, sample rate); everything comes back through a
 //! [`SessionListener`] the application implements.
 
-mod cdr;
 mod dab_scan;
 mod scan;
 mod session;
@@ -294,6 +293,18 @@ pub struct CdrReception {
     /// The service heard in place of FM. FM stays until the service chosen
     /// has sound, and comes back when it has none.
     pub playing: Option<u16>,
+}
+
+impl CdrReception {
+    pub(crate) fn new(station_hz: f64, reception: fmradio::cdr::CdrReception) -> Self {
+        Self {
+            station_hz,
+            services: reception.services,
+            mer_db: reception.mer_db,
+            audio: reception.audio,
+            playing: reception.playing,
+        }
+    }
 }
 
 /// The FM band to scan, which depends on the country.
