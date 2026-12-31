@@ -43,6 +43,7 @@
 mod digital_files;
 
 use crossbeam::channel;
+use desperado::waterfall::{self, Waterfall, WaterfallView};
 use desperado::wav::{WavFormat, WavWriter};
 use fmradio::digital::{DigitalCompanion, DigitalReception};
 use fmradio::{FmReceiver, RdsInfo};
@@ -306,6 +307,7 @@ impl TuiState {
 
 fn spawn_inline_tui(
     state: Arc<Mutex<TuiState>>,
+    waterfall: Arc<Mutex<Waterfall>>,
     running: Arc<AtomicBool>,
     stereo_enabled: Arc<AtomicBool>,
     adjust_tx: tokio::sync::mpsc::UnboundedSender<RtlSdrMessage>,
@@ -318,8 +320,9 @@ fn spawn_inline_tui(
         let mut terminal = match Terminal::with_options(
             backend,
             TerminalOptions {
-                // The statistics, two lines of digital services, the keys.
-                viewport: Viewport::Inline(18),
+                // The statistics, two lines of digital services, the band, the
+                // keys; less in a small terminal.
+                viewport: Viewport::Inline(18 + waterfall::ROWS),
             },
         ) {
             Ok(t) => t,
@@ -329,8 +332,12 @@ fn spawn_inline_tui(
             }
         };
 
+        let mut view = WaterfallView::new(&stderr());
+
         while running.load(Ordering::Relaxed) {
-            if let Ok(s) = state.lock() {
+            // The receiver does not wait for the terminal.
+            let snapshot = state.lock().ok().map(|s| s.clone());
+            if let Some(s) = snapshot {
                 let rds_bler = if s.rds_total_blocks > 0 {
                     100.0 * (1.0 - s.rds_valid_blocks as f64 / s.rds_total_blocks as f64)
                 } else {
@@ -351,12 +358,12 @@ fn spawn_inline_tui(
                         .map(|digital| digital_lines(digital, s.digital_service))
                         .unwrap_or_default();
                     let height = 15 + digital.len() as u16;
-                    let chunks =
-                        Layout::vertical([Constraint::Length(height), Constraint::Length(1)])
-                            .split(area);
-
-                    let body = chunks[0];
-                    let footer = chunks[1];
+                    let [body, band, footer] = Layout::vertical([
+                        Constraint::Length(height),
+                        Constraint::Max(waterfall::ROWS),
+                        Constraint::Length(1),
+                    ])
+                    .areas(area);
                     let stats_area = body;
                     let inner = stats_area.width.saturating_sub(4) as usize;
                     let src = one_line(&s.source, inner.saturating_sub(9));
@@ -459,12 +466,20 @@ fn spawn_inline_tui(
                     let keys = controls.into_iter().flat_map(|key| [rule.clone(), key]);
                     let footer_widget = Paragraph::new(Line::from_iter(keys.skip(1))).centered();
                     f.render_widget(footer_widget, footer);
+
+                    if let Ok(waterfall) = waterfall.lock() {
+                        let station_hz = f64::from(s.center_freq_hz);
+                        let label = format!("{:.1}", station_hz / 1e6);
+                        view.render(f, band, &waterfall, station_hz, &label);
+                    }
                 });
+                let _ = view.flush(&mut stderr());
             }
 
-            if event::poll(Duration::from_millis(1)).unwrap_or(false) {
+            if event::poll(Duration::from_millis(50)).unwrap_or(false) {
                 match event::read() {
                     Ok(Event::Resize(_, _)) => {
+                        let _ = view.clear(&mut stderr());
                         let _ = terminal.autoresize();
                         let _ = terminal.clear();
                     }
@@ -548,10 +563,9 @@ fn spawn_inline_tui(
                     _ => {}
                 }
             }
-
-            thread::sleep(Duration::from_millis(250));
         }
 
+        let _ = view.clear(&mut stderr());
         let _ = terminal.clear();
         let _ = terminal.show_cursor();
         let _ = disable_raw_mode();
@@ -768,6 +782,7 @@ async fn main() -> desperado::Result<()> {
         gain: effective_gain,
     }));
     let app_running = Arc::new(AtomicBool::new(true));
+    let waterfall = Arc::new(Mutex::new(Waterfall::new()));
     let tui_thread = if args.tui {
         let can_hard_retune = args.source.starts_with("rtlsdr://")
             || args.source.starts_with("airspy://")
@@ -775,6 +790,7 @@ async fn main() -> desperado::Result<()> {
         let gain_steps = gain_steps_for_source(&args.source);
         Some(spawn_inline_tui(
             tui_state.clone(),
+            waterfall.clone(),
             app_running.clone(),
             stereo_enabled.clone(),
             adjust_tx.clone(),
@@ -821,6 +837,7 @@ async fn main() -> desperado::Result<()> {
         &queue,
         wav_writer.as_mut(),
         args.tui.then(|| tui_state.clone()),
+        args.tui.then_some(waterfall),
         stereo_enabled.clone(),
         &mut adjust_rx,
         &mut current_center_hz,
@@ -1008,6 +1025,7 @@ async fn run(
     queue: &channel::Receiver<f32>,
     mut wav_writer: Option<&mut WavWriter>,
     tui_state: Option<Arc<Mutex<TuiState>>>,
+    waterfall: Option<Arc<Mutex<Waterfall>>>,
     stereo_enabled: Arc<AtomicBool>,
     adjust_rx: &mut tokio::sync::mpsc::UnboundedReceiver<RtlSdrMessage>,
     current_center_hz: &mut u32,
@@ -1082,6 +1100,13 @@ async fn run(
         if settle_drop_chunks > 0 {
             settle_drop_chunks -= 1;
             continue;
+        }
+
+        if let Some(waterfall) = &waterfall
+            && let Ok(mut waterfall) = waterfall.lock()
+        {
+            let tuning_hz = tuning_freq_from_center(*current_center_hz, args.offset_freq_hz());
+            waterfall.feed(&chunk, args.sample_rate_hz(), f64::from(tuning_hz));
         }
 
         fm.stereo_enabled = stereo_enabled.load(Ordering::Relaxed);

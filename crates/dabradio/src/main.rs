@@ -44,6 +44,7 @@ use desperado::DeviceConfig;
 use desperado::Gain;
 use desperado::IqAsyncSource;
 use desperado::sdr::{gain_steps_for_source, is_device_uri};
+use desperado::waterfall::{self, Waterfall, WaterfallView};
 use desperado::wav::{WavFormat, WavWriter};
 use desperado::{IqFormat, IqSource};
 use futures::StreamExt;
@@ -253,6 +254,7 @@ impl Drop for TuiGuard {
 
 fn spawn_dab_tui(
     state: Arc<Mutex<TuiState>>,
+    waterfall: Arc<Mutex<Waterfall>>,
     running: Arc<AtomicBool>,
     keyboard_available: bool,
     inline_image_support: bool,
@@ -265,7 +267,8 @@ fn spawn_dab_tui(
         let mut terminal = match Terminal::with_options(
             backend,
             TerminalOptions {
-                viewport: Viewport::Inline(20),
+                // Less in a small terminal.
+                viewport: Viewport::Inline(20 + waterfall::ROWS),
             },
         ) {
             Ok(t) => t,
@@ -278,6 +281,7 @@ fn spawn_dab_tui(
 
         let mut save_message_until: Option<Instant> = None;
         let mut last_image: Option<(String, Rect, usize)> = None;
+        let mut view = WaterfallView::new(&std::io::stdout());
 
         while running.load(Ordering::Relaxed) {
             // Auto-clear save feedback after a few seconds
@@ -296,6 +300,8 @@ fn spawn_dab_tui(
                 if inline_image_support && s.clear_mot_image {
                     // Clear before drawing: the snapshot may already contain
                     // the new station's first image. Invalidate its cache too.
+                    // All images go, the waterfall's too.
+                    let _ = view.clear(&mut std::io::stdout());
                     let _ = std::io::stdout().write_all(b"\x1b_Ga=d\x1b\\");
                     let _ = std::io::stdout().flush();
                     last_image = None;
@@ -304,18 +310,22 @@ fn spawn_dab_tui(
                 let _ = terminal.draw(|f| {
                     let area = f.area();
 
-                    // Outer vertical split: header (1) / body (fill) / footer (1)
+                    // The waterfall has what the rest leaves.
+                    let band_rows = area.height.saturating_sub(20).min(waterfall::ROWS);
+                    // Outer vertical split: header (1) / body / waterfall / footer (1)
                     let rows = Layout::default()
                         .direction(Direction::Vertical)
                         .constraints([
                             Constraint::Length(1),
                             Constraint::Min(0),
+                            Constraint::Length(band_rows),
                             Constraint::Length(1),
                         ])
                         .split(area);
                     let header_area = rows[0];
                     let body_area = rows[1];
-                    let footer_area = rows[2];
+                    let band_area = rows[2];
+                    let footer_area = rows[3];
 
                     // ── Header ──
                     let ensemble_display = if s.ensemble_name.is_empty() {
@@ -475,7 +485,13 @@ fn spawn_dab_tui(
                     if inline_image_support && let Some(path) = &s.mot_preview_path {
                         image_to_draw = Some((path.clone(), right, s.mot_count));
                     }
+
+                    if let Ok(waterfall) = waterfall.lock() {
+                        let channel_hz = f64::from(s.center_freq_hz);
+                        view.render(f, band_area, &waterfall, channel_hz, &s.channel);
+                    }
                 });
+                let _ = view.flush(&mut std::io::stdout());
                 // Decode/transmit MOT only when its content or layout changes.
                 if image_to_draw != last_image {
                     if let Some((path, area, _)) = &image_to_draw {
@@ -492,6 +508,7 @@ fn spawn_dab_tui(
                         // Clear Kitty graphics layer images before resize;
                         // they persist at old absolute coordinates otherwise,
                         // creating a "patchwork" of ghost images.
+                        let _ = view.clear(&mut std::io::stdout());
                         if inline_image_support {
                             let _ = std::io::stdout().write_all(b"\x1b_Ga=d\x1b\\");
                             let _ = std::io::stdout().flush();
@@ -565,6 +582,7 @@ fn spawn_dab_tui(
             thread::sleep(Duration::from_millis(50));
         }
 
+        let _ = view.clear(&mut std::io::stdout());
         let _ = terminal.clear();
         let _ = terminal.show_cursor();
         let _ = disable_raw_mode();
@@ -931,12 +949,14 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         status: "starting".to_string(),
         ..Default::default()
     }));
+    let waterfall = Arc::new(Mutex::new(Waterfall::new()));
     let _tui_guard = if tui_enabled {
         let gain_steps = gain_steps_for_source(&source_uri);
         Some(TuiGuard {
             running: app_running.clone(),
             handle: Some(spawn_dab_tui(
                 tui_state.clone(),
+                waterfall.clone(),
                 app_running.clone(),
                 keyboard_available,
                 inline_image_support,
@@ -1172,6 +1192,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             let keep_from = startup_discard_samples;
             startup_discard_samples = 0;
             samples = samples.split_off(keep_from);
+        }
+        if tui_enabled && let Ok(mut waterfall) = waterfall.lock() {
+            waterfall.feed(&samples, input_sample_rate, f64::from(input_center));
         }
         let out = dab.process(&samples);
 
@@ -1784,19 +1807,7 @@ fn hash_bytes(data: &[u8]) -> u64 {
 }
 
 fn terminal_supports_inline_images() -> bool {
-    if !std::io::stdout().is_terminal() {
-        return false;
-    }
-
-    let term = std::env::var("TERM").unwrap_or_default().to_lowercase();
-    let term_program = std::env::var("TERM_PROGRAM")
-        .unwrap_or_default()
-        .to_lowercase();
-
-    std::env::var_os("KITTY_WINDOW_ID").is_some()
-        || term.contains("kitty")
-        || term.contains("ghostty")
-        || term_program.contains("ghostty")
+    std::io::stdout().is_terminal() && waterfall::supports_images()
 }
 
 fn show_image_in_terminal(

@@ -34,6 +34,10 @@ clap = { version = "4.6.1", features = ["color", "derive", "wrap_help", "env"], 
 # For waterfall example
 plotters = { version = "0.3.7", optional = true }
 rustfft = { version = "6.4.1", optional = true }
+# For the waterfall of terminal dashboards
+base64 = { version = "0.22", optional = true }
+flate2 = { version = "1", optional = true }
+ratatui = { version = "0.30", default-features = false, optional = true }
 
 [dev-dependencies]
 approx = "0.5.1"
@@ -49,6 +53,7 @@ soapy = ["dep:soapysdr"]
 resampler = []
 clap = ["dep:clap"]
 spectrum = ["dep:rustfft"]
+tui = ["spectrum", "dep:base64", "dep:flate2", "dep:ratatui"]
 waterfall = ["dep:plotters", "spectrum", "clap"]
 
 [[example]]

@@ -41,6 +41,8 @@ pub mod rtlsdr;
 pub mod sdr;
 #[cfg(feature = "soapy")]
 pub mod soapy;
+#[cfg(feature = "tui")]
+pub mod waterfall;
 pub mod wav;
 pub mod wav_iq;
 
