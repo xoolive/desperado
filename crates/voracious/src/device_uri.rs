@@ -3,7 +3,6 @@
 //! This module handles CLI-level concerns of parsing device URIs
 //! (rtlsdr://, airspy://, soapy://) and building IQ sources from them.
 
-use desperado::Gain;
 use desperado::{DeviceConfig, IqSource as BaseIqSource};
 use std::io;
 use std::str::FromStr;
@@ -21,11 +20,11 @@ pub fn build_device_source(
     center_freq_hz: u32,
     sample_rate: u32,
 ) -> Result<BaseIqSource, io::Error> {
-    if uri.starts_with("airspy://") {
-        return build_airspy_source(uri, center_freq_hz, sample_rate);
-    }
-
-    let configured_uri = ensure_tuning_query(uri, center_freq_hz, sample_rate);
+    let configured_uri = if uri.starts_with("airspy://") {
+        with_tuning(uri, center_freq_hz, sample_rate)
+    } else {
+        ensure_tuning_query(uri, center_freq_hz, sample_rate)
+    };
     let config =
         DeviceConfig::from_str(&configured_uri).map_err(|e| io::Error::other(e.to_string()))?;
     BaseIqSource::from_device_config(config).map_err(|e| io::Error::other(e.to_string()))
@@ -73,56 +72,4 @@ fn ensure_tuning_query(uri: &str, center_freq_hz: u32, sample_rate: u32) -> Stri
         out.push_str(&format!("rate={sample_rate}"));
     }
     out
-}
-
-/// Build Airspy device source from URI.
-fn build_airspy_source(
-    uri: &str,
-    center_freq_hz: u32,
-    sample_rate: u32,
-) -> Result<BaseIqSource, io::Error> {
-    let rest = &uri["airspy://".len()..];
-    let (device_part, query) = if let Some(pos) = rest.find('?') {
-        (&rest[..pos], &rest[pos + 1..])
-    } else {
-        (rest, "")
-    };
-
-    let device_index = if device_part.is_empty() {
-        0
-    } else {
-        device_part
-            .parse::<usize>()
-            .map_err(|_| io::Error::other(format!("Invalid airspy device index: {device_part}")))?
-    };
-
-    let mut gain = Gain::Auto;
-
-    for param in query.split('&') {
-        if param.is_empty() {
-            continue;
-        }
-        let kv: Vec<&str> = param.splitn(2, '=').collect();
-        if kv.len() != 2 {
-            continue;
-        }
-        if kv[0] == "gain" {
-            gain = if kv[1].eq_ignore_ascii_case("auto") {
-                Gain::Auto
-            } else {
-                Gain::Manual(
-                    kv[1]
-                        .parse::<f64>()
-                        .map_err(|_| io::Error::other(format!("Invalid airspy gain: {}", kv[1])))?,
-                )
-            };
-        }
-    }
-
-    let config =
-        desperado::airspy::AirspyConfig::new(device_index, center_freq_hz, sample_rate, gain);
-    let source = desperado::airspy::AirspySdrReader::new(&config)
-        .map_err(|e| io::Error::other(e.to_string()))?;
-
-    Ok(BaseIqSource::Airspy(source))
 }

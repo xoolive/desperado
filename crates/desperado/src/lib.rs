@@ -415,17 +415,71 @@ pub enum DeviceConfig {
     HackRf(hackrf::HackRfConfig),
 }
 
+/// The `key=value` options of a device URI.
+#[cfg(any(
+    feature = "rtlsdr",
+    feature = "soapy",
+    feature = "pluto",
+    feature = "airspy",
+    feature = "hackrf"
+))]
+fn query_params(query: &str) -> impl Iterator<Item = Result<(&str, &str)>> {
+    query.split('&').filter(|p| !p.is_empty()).map(|param| {
+        param
+            .split_once('=')
+            .ok_or_else(|| Error::other(format!("Device URI option '{param}' has no value")))
+    })
+}
+
+/// A device URI option that is on or off.
+#[cfg(any(
+    feature = "rtlsdr",
+    feature = "soapy",
+    feature = "airspy",
+    feature = "hackrf"
+))]
+fn parse_switch(key: &str, value: &str) -> Result<bool> {
+    match value.to_ascii_lowercase().as_str() {
+        "1" | "true" | "on" | "yes" => Ok(true),
+        "0" | "false" | "off" | "no" => Ok(false),
+        _ => Err(Error::other(format!(
+            "Invalid {key} '{value}': expected true or false"
+        ))),
+    }
+}
+
+/// An option that would otherwise be dropped without a word.
+#[cfg(any(
+    feature = "rtlsdr",
+    feature = "soapy",
+    feature = "pluto",
+    feature = "airspy",
+    feature = "hackrf"
+))]
+fn unknown_param(scheme: &str, key: &str, known: &str) -> Error {
+    Error::other(format!(
+        "Unknown option '{key}' for {scheme}://, expected one of: {known}"
+    ))
+}
+
 impl std::str::FromStr for DeviceConfig {
     type Err = Error;
 
     /// Parse device configuration from URL-style string
     ///
     /// Supported formats:
-    /// - `rtlsdr://[device_index]?freq=<hz>&rate=<hz>&gain=<db|auto>&bias_tee=<bool>`
+    /// - `rtlsdr://[device_index]?freq=<hz>&rate=<hz>&gain=<db|auto>&bias_tee=<bool>&serial=<serial>&ppm=<ppm>`
+    /// - `airspy://[device_index]?freq=<hz>&rate=<hz>&gain=<db|auto>&gain_mode=<linearity|sensitivity>&bias_tee=<bool>&serial=<serial>`,
+    ///   or the gain of each stage: `lna_gain=<0-14>&mixer_gain=<0-15>&vga_gain=<0-15>`
+    /// - `hackrf://[device_index]?freq=<hz>&rate=<hz>&gain=<db|auto>&amp=<bool>&bias_tee=<bool>`,
+    ///   or the gain of each stage: `lna_gain=<db>&vga_gain=<db>`
     /// - `soapy://<driver>?freq=<hz>&rate=<hz>&gain=<db|auto>&bias_tee=<bool>`
-    /// - `pluto://<uri>?freq=<hz>&gain=<db|auto>`
+    /// - `pluto://<uri>?freq=<hz>&rate=<hz>&gain=<db|auto>`
     ///
-    /// For RTL-SDR, if `device_index` is omitted, it defaults to 0 (first device).
+    /// The gain of a stage prevails over `gain`, and a `serial` over the index.
+    /// An unknown option, or one without a value, is an error.
+    ///
+    /// For RTL-SDR, Airspy and HackRF, if `device_index` is omitted, it defaults to 0 (first device).
     ///
     /// For PlutoSDR, the URI can be:
     /// - An IP address: `pluto://192.168.2.1`
@@ -513,41 +567,41 @@ impl std::str::FromStr for DeviceConfig {
                 // port or the order of enumeration.
                 let mut serial: Option<String> = None;
 
-                for param in query.split('&') {
-                    if param.is_empty() {
-                        continue;
-                    }
-                    let kv: Vec<&str> = param.splitn(2, '=').collect();
-                    if kv.len() != 2 {
-                        continue;
-                    }
-                    match kv[0] {
+                for param in query_params(query) {
+                    let (key, value) = param?;
+                    match key {
                         "freq" | "frequency" => {
-                            center_freq = Some(parse_si_value(kv[1])?);
+                            center_freq = Some(parse_si_value(value)?);
                         }
                         "rate" | "sample_rate" => {
-                            sample_rate = Some(parse_si_value(kv[1])?);
+                            sample_rate = Some(parse_si_value(value)?);
                         }
                         "gain" => {
-                            if kv[1].to_lowercase() == "auto" {
+                            if value.to_lowercase() == "auto" {
                                 gain = Gain::Auto;
                             } else {
-                                let gain_db: f64 = kv[1].parse().map_err(|_| {
-                                    Error::other(format!("Invalid gain: {}", kv[1]))
+                                let gain_db: f64 = value.parse().map_err(|_| {
+                                    Error::other(format!("Invalid gain: {}", value))
                                 })?;
                                 gain = Gain::Manual(gain_db);
                             }
                         }
                         "bias_tee" | "bias-tee" => {
-                            bias_tee = kv[1].to_lowercase() == "true" || kv[1] == "1";
+                            bias_tee = parse_switch(key, value)?;
                         }
-                        "serial" => serial = Some(kv[1].to_string()),
+                        "serial" => serial = Some(value.to_string()),
                         "ppm" | "freq_correction" | "freq-correction" => {
-                            ppm = kv[1]
+                            ppm = value
                                 .parse::<i32>()
-                                .map_err(|_| Error::other(format!("Invalid ppm: {}", kv[1])))?;
+                                .map_err(|_| Error::other(format!("Invalid ppm: {}", value)))?;
                         }
-                        _ => {} // Ignore unknown parameters
+                        _ => {
+                            return Err(unknown_param(
+                                scheme,
+                                key,
+                                "freq, rate, gain, bias_tee, serial, ppm",
+                            ));
+                        }
                     }
                 }
 
@@ -590,28 +644,22 @@ impl std::str::FromStr for DeviceConfig {
                 let channel = 0;
                 let mut bias_tee = false;
 
-                for param in query.split('&') {
-                    if param.is_empty() {
-                        continue;
-                    }
-                    let kv: Vec<&str> = param.splitn(2, '=').collect();
-                    if kv.len() != 2 {
-                        continue;
-                    }
-                    match kv[0] {
+                for param in query_params(query) {
+                    let (key, value) = param?;
+                    match key {
                         "freq" | "frequency" => {
-                            center_freq = Some(parse_si_value(kv[1])?);
+                            center_freq = Some(parse_si_value(value)?);
                         }
                         "rate" | "sample_rate" => {
-                            sample_rate = Some(parse_si_value(kv[1])?);
+                            sample_rate = Some(parse_si_value(value)?);
                         }
                         "gain" => {
-                            gain = Gain::parse(kv[1])?;
+                            gain = Gain::parse(value)?;
                         }
                         "bias_tee" | "bias-tee" => {
-                            bias_tee = kv[1].to_lowercase() == "true" || kv[1] == "1";
+                            bias_tee = parse_switch(key, value)?;
                         }
-                        _ => {} // Ignore unknown parameters
+                        _ => return Err(unknown_param(scheme, key, "freq, rate, gain, bias_tee")),
                     }
                 }
 
@@ -651,32 +699,26 @@ impl std::str::FromStr for DeviceConfig {
                 let mut sample_rate: Option<i64> = None;
                 let mut gain = Gain::Manual(40.0); // Default manual gain for Pluto
 
-                for param in query.split('&') {
-                    if param.is_empty() {
-                        continue;
-                    }
-                    let kv: Vec<&str> = param.splitn(2, '=').collect();
-                    if kv.len() != 2 {
-                        continue;
-                    }
-                    match kv[0] {
+                for param in query_params(query) {
+                    let (key, value) = param?;
+                    match key {
                         "freq" | "frequency" => {
-                            center_freq = Some(parse_si_value(kv[1])?);
+                            center_freq = Some(parse_si_value(value)?);
                         }
                         "rate" | "sample_rate" => {
-                            sample_rate = Some(parse_si_value(kv[1])?);
+                            sample_rate = Some(parse_si_value(value)?);
                         }
                         "gain" => {
-                            if kv[1].to_lowercase() == "auto" {
+                            if value.to_lowercase() == "auto" {
                                 gain = Gain::Auto;
                             } else {
-                                let gain_db: f64 = kv[1].parse().map_err(|_| {
-                                    Error::other(format!("Invalid gain: {}", kv[1]))
+                                let gain_db: f64 = value.parse().map_err(|_| {
+                                    Error::other(format!("Invalid gain: {}", value))
                                 })?;
                                 gain = Gain::Manual(gain_db);
                             }
                         }
-                        _ => {} // Ignore unknown parameters
+                        _ => return Err(unknown_param(scheme, key, "freq, rate, gain")),
                     }
                 }
 
@@ -717,51 +759,53 @@ impl std::str::FromStr for DeviceConfig {
                 let mut mixer_gain: Option<u8> = None;
                 let mut vga_gain: Option<u8> = None;
                 let mut gain_mode = airspy::AirspyGainMode::default();
+                let mut bias_tee = false;
+                let mut serial: Option<u64> = None;
 
-                for param in query.split('&') {
-                    if param.is_empty() {
-                        continue;
-                    }
-                    let kv: Vec<&str> = param.splitn(2, '=').collect();
-                    if kv.len() != 2 {
-                        continue;
-                    }
-                    match kv[0] {
+                for param in query_params(query) {
+                    let (key, value) = param?;
+                    match key {
                         "freq" | "frequency" => {
-                            center_freq = Some(parse_si_value(kv[1])?);
+                            center_freq = Some(parse_si_value(value)?);
                         }
                         "rate" | "sample_rate" => {
-                            sample_rate = Some(parse_si_value(kv[1])?);
+                            sample_rate = Some(parse_si_value(value)?);
                         }
                         "gain" => {
-                            if kv[1].to_lowercase() == "auto" {
+                            if value.to_lowercase() == "auto" {
                                 gain = Gain::Auto;
                             } else {
-                                let gain_db: f64 = kv[1].parse().map_err(|_| {
-                                    Error::other(format!("Invalid gain: {}", kv[1]))
+                                let gain_db: f64 = value.parse().map_err(|_| {
+                                    Error::other(format!("Invalid gain: {}", value))
                                 })?;
                                 gain = Gain::Manual(gain_db);
                             }
                         }
                         "lna" | "lna_gain" => {
-                            let v: u8 = kv[1].parse().map_err(|_| {
-                                Error::other(format!("Invalid lna gain: {}", kv[1]))
+                            let v: u8 = value.parse().map_err(|_| {
+                                Error::other(format!("Invalid lna gain: {}", value))
                             })?;
                             lna_gain = Some(v);
                         }
                         "mix" | "mixer" | "mixer_gain" => {
-                            let v: u8 = kv[1].parse().map_err(|_| {
-                                Error::other(format!("Invalid mixer gain: {}", kv[1]))
+                            let v: u8 = value.parse().map_err(|_| {
+                                Error::other(format!("Invalid mixer gain: {}", value))
                             })?;
                             mixer_gain = Some(v);
                         }
                         "if" | "if_gain" | "vga" | "vga_gain" => {
-                            let v: u8 = kv[1].parse().map_err(|_| {
-                                Error::other(format!("Invalid IF/VGA gain: {}", kv[1]))
+                            let v: u8 = value.parse().map_err(|_| {
+                                Error::other(format!("Invalid IF/VGA gain: {}", value))
                             })?;
                             vga_gain = Some(v);
                         }
-                        "gain_mode" | "gain-mode" => match kv[1].to_lowercase().as_str() {
+                        "bias_tee" | "bias-tee" => {
+                            bias_tee = parse_switch(key, value)?;
+                        }
+                        "serial" => {
+                            serial = Some(sdr::parse_airspy_serial(value).map_err(Error::other)?);
+                        }
+                        "gain_mode" | "gain-mode" => match value.to_lowercase().as_str() {
                             "linearity" | "linear" => {
                                 gain_mode = airspy::AirspyGainMode::Linearity;
                             }
@@ -771,11 +815,17 @@ impl std::str::FromStr for DeviceConfig {
                             _ => {
                                 return Err(Error::other(format!(
                                     "Invalid gain_mode '{}': expected 'linearity' or 'sensitivity'",
-                                    kv[1]
+                                    value
                                 )));
                             }
                         },
-                        _ => {} // Ignore unknown parameters
+                        _ => {
+                            return Err(unknown_param(
+                                scheme,
+                                key,
+                                "freq, rate, gain, gain_mode, lna_gain, mixer_gain, vga_gain, bias_tee, serial",
+                            ));
+                        }
                     }
                 }
 
@@ -790,6 +840,10 @@ impl std::str::FromStr for DeviceConfig {
                 cfg.mixer_gain = mixer_gain;
                 cfg.vga_gain = vga_gain;
                 cfg.gain_mode = gain_mode;
+                cfg.bias_tee = bias_tee;
+                if let Some(serial) = serial {
+                    cfg.device = airspy::DeviceSelector::Serial(serial);
+                }
                 Ok(DeviceConfig::Airspy(cfg))
             }
             #[cfg(feature = "hackrf")]
@@ -813,34 +867,49 @@ impl std::str::FromStr for DeviceConfig {
                 let mut center_freq: Option<u64> = None;
                 let mut sample_rate: Option<u32> = None;
                 let mut gain = Gain::Auto;
+                // Gains of the stages, which prevail over `gain`, as for an Airspy
+                let mut stages = Vec::new();
                 let mut amp_enable = false;
                 let mut bias_tee = false;
 
-                for param in query.split('&') {
-                    if param.is_empty() {
-                        continue;
-                    }
-                    let kv: Vec<&str> = param.splitn(2, '=').collect();
-                    if kv.len() != 2 {
-                        continue;
-                    }
-                    match kv[0] {
+                for param in query_params(query) {
+                    let (key, value) = param?;
+                    match key {
                         "freq" | "frequency" => {
-                            center_freq = Some(parse_si_value(kv[1])?);
+                            center_freq = Some(parse_si_value(value)?);
                         }
                         "rate" | "sample_rate" => {
-                            sample_rate = Some(parse_si_value(kv[1])?);
+                            sample_rate = Some(parse_si_value(value)?);
                         }
                         "gain" => {
-                            gain = Gain::parse(kv[1])?;
+                            gain = Gain::parse(value)?;
+                        }
+                        "lna" | "lna_gain" | "vga" | "vga_gain" => {
+                            let db: u32 = value
+                                .parse()
+                                .map_err(|_| Error::other(format!("Invalid {key}: {value}")))?;
+                            stages.push(GainElement {
+                                name: if key.starts_with("lna") {
+                                    GainElementName::Lna
+                                } else {
+                                    GainElementName::Vga
+                                },
+                                value_db: f64::from(db),
+                            });
                         }
                         "amp" | "amp_enable" => {
-                            amp_enable = kv[1].to_lowercase() == "true" || kv[1] == "1";
+                            amp_enable = parse_switch(key, value)?;
                         }
                         "bias_tee" | "bias-tee" => {
-                            bias_tee = kv[1].to_lowercase() == "true" || kv[1] == "1";
+                            bias_tee = parse_switch(key, value)?;
                         }
-                        _ => {} // Ignore unknown parameters
+                        _ => {
+                            return Err(unknown_param(
+                                scheme,
+                                key,
+                                "freq, rate, gain, lna_gain, vga_gain, amp, bias_tee",
+                            ));
+                        }
                     }
                 }
 
@@ -848,6 +917,10 @@ impl std::str::FromStr for DeviceConfig {
                     .ok_or_else(|| Error::other("Missing freq parameter".to_string()))?;
                 let sample_rate = sample_rate
                     .ok_or_else(|| Error::other("Missing rate parameter".to_string()))?;
+
+                if !stages.is_empty() {
+                    gain = Gain::Elements(stages);
+                }
 
                 Ok(DeviceConfig::HackRf(hackrf::HackRfConfig {
                     device_index,
@@ -1633,6 +1706,73 @@ mod tests {
             panic!("an RTL-SDR")
         };
         assert_eq!(rtl.device, rtlsdr::DeviceSelector::Index(1));
+    }
+
+    #[cfg(feature = "airspy")]
+    #[test]
+    fn airspy_uri_options() {
+        let airspy = |options: &str| {
+            let uri = format!("airspy://1?freq=1090M&rate=6M{options}");
+            match uri.parse::<DeviceConfig>().unwrap() {
+                DeviceConfig::Airspy(config) => config,
+                other => panic!("{other:?}"),
+            }
+        };
+        let config = airspy("");
+        assert_eq!(config.device, airspy::DeviceSelector::Index(1));
+        assert!(!config.bias_tee);
+
+        let config = airspy("&bias_tee=on&serial=0x35AC63DC2D8C7A4F&lna_gain=14&vga=9");
+        assert_eq!(
+            config.device,
+            airspy::DeviceSelector::Serial(0x35AC_63DC_2D8C_7A4F)
+        );
+        assert!(config.bias_tee);
+        assert_eq!((config.lna_gain, config.vga_gain), (Some(14), Some(9)));
+    }
+
+    #[cfg(feature = "hackrf")]
+    #[test]
+    fn hackrf_uri_stage_gains() {
+        let gain = |options: &str| {
+            let uri = format!("hackrf://?freq=1032M&rate=16M&{options}");
+            match uri.parse::<DeviceConfig>().unwrap() {
+                DeviceConfig::HackRf(config) => config.gain,
+                other => panic!("{other:?}"),
+            }
+        };
+        let stages = Gain::parse("LNA=16,VGA=34").unwrap();
+        assert_eq!(gain("lna_gain=16&vga_gain=34"), stages);
+        assert_eq!(gain("gain=LNA=16,VGA=34"), stages);
+        // Also over the default gain that applications add
+        assert_eq!(gain("lna=16&vga=34&gain=72"), stages);
+        assert_eq!(gain("gain=72"), Gain::Manual(72.0));
+    }
+
+    #[cfg(all(feature = "rtlsdr", feature = "airspy", feature = "hackrf"))]
+    #[test]
+    fn device_uri_refuses_what_it_would_ignore() {
+        for scheme in ["rtlsdr", "airspy", "hackrf"] {
+            for (options, expected) in [
+                ("gian=12", "'gian'"),
+                ("bias_tee", "'bias_tee' has no value"),
+                ("bias_tee=maybe", "'maybe'"),
+            ] {
+                let uri = format!("{scheme}://0?freq=100M&rate=2.4M&{options}");
+                let error = uri.parse::<DeviceConfig>().unwrap_err().to_string();
+                assert!(error.contains(expected), "{uri}: {error}");
+            }
+        }
+        assert!(
+            "airspy://?freq=100M&rate=6M&serial=abc"
+                .parse::<DeviceConfig>()
+                .is_err()
+        );
+        assert!(
+            "hackrf://?freq=100M&rate=2M&serial=1"
+                .parse::<DeviceConfig>()
+                .is_err()
+        );
     }
 
     use super::*;

@@ -18,11 +18,15 @@
 
 ### Changed
 
+- **Breaking:** an unknown option in a device URI, one without a value (`?bias_tee`), or a switch that is neither true nor false, is now an error. They were ignored without a word, so that `gian=12` left the gain automatic. `on`, `off`, `yes` and `no` are accepted for switches.
 - voracious: Morse playback (`--audio`, `audio::MorseMonitor`) follows the ident's tone with a 36 Hz wide filter instead of 80 Hz, and only lets through what stands out of the noise measured beside it for as long as a dot: silence between the idents.
 - voracious: `SignalQualityMetrics` and `IlsFrame` have new fields; `IlsSide` has a new variant, `Unknown`; `IlsLocalizerDemodulator::precompute_morse_envelope` becomes the function `ils_loc::ident_envelope`, and the constants of the former ILS channel filter are removed.
 
 ### Fixed
 
+- `airspy://` URIs: `bias_tee` and `serial` were ignored: an LNA powered through the coaxial cable stayed off, and the first Airspy was opened.
+- `hackrf://` URIs: `lna_gain` and `vga_gain` (or `lna`, `vga`) were ignored, leaving the default gains.
+- voracious: `airspy://` URIs only took `gain` into account, not the gains of the stages.
 - dabradio: messages go to the standard error, no longer among the JSON of `--json` on the standard output.
 - voracious: `ddm` of ILS frames follows ICAO's definition, the difference of the modulation depths. It was divided by their sum: values were about 2.5 times too large for a nominal localizer, more for a weak modulation. `side` and `ddm_std` follow. For demodulated audio (WAV), which has no carrier, it is estimated from the nominal sum of the depths and flagged by the new `ddm_estimated` (`voracious::decoders::estimate_ddm`); the modulation depths, meaningless until now, too.
 - voracious: an ILS localizer that is not received is no longer reported as `OnCourse`, `Left` or `Right`, but `Unknown`.
