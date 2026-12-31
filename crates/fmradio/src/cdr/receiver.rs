@@ -5,10 +5,11 @@ use std::f32::consts::TAU;
 use desperado::dsp::{DspBlock, rotate::Rotate};
 use num_complex::Complex;
 
+use super::BAND;
 use super::fec::{Ldpc, crc6, deinterleave, pack, permutation, scrambler, viterbi};
-use super::front_end::FrontEnd;
 use super::multiplex::{self, CdrNetwork};
 use super::ofdm::{Cells, Demodulator, INFORMATION_CARRIERS, SYMBOLS, is_data, pilots};
+use crate::digital::filter::Resampler;
 
 /// Codewords in a 640 ms frame.
 const CODEWORDS: usize = 10;
@@ -110,7 +111,7 @@ pub struct CdrUnit {
 /// A CDR receiver for one station within the captured band.
 pub struct CdrReceiver {
     rotate: Rotate,
-    front_end: FrontEnd,
+    front_end: Resampler,
     demodulator: Demodulator,
     decoder: FrameDecoder,
     /// Sub-frames of the current frame.
@@ -133,7 +134,7 @@ impl CdrReceiver {
         }
         Ok(Self {
             rotate: Rotate::new((-f64::from(TAU) * offset / f64::from(sample_rate)) as f32),
-            front_end: FrontEnd::new(sample_rate),
+            front_end: Resampler::new(sample_rate, &BAND),
             demodulator: Demodulator::new(),
             decoder: FrameDecoder::new(),
             frame: Vec::new(),

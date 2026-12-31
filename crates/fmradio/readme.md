@@ -72,6 +72,22 @@ Extract RDS data as JSON (newline-delimited, one group per line):
 cargo run --release -p fmradio -- rtlsdr:// -c 98.1M
 ```
 
+### Digital services next to a station (CDR, HD Radio)
+
+Some FM stations carry digital sidebands: China Digital Radio (GY/T 268) in China, HD Radio (NRSC-5) in the Americas. With `--tui`, both are looked for next to the station; the services found are shown with what they play, and `D` goes from FM to each of them and back.
+
+`--digital` writes the sound of each service to its own file, and prints the reception quality and what the station tells about itself:
+
+```bash
+cargo run --release -p fmradio -- gqrx_20260728_230507_106100000_1024000_fc.raw.zst --digital beijing --digital-play 703
+cargo run --release -p fmradio -- gqrx_20260916_220902_106800000_2400000_fc.raw.zst -c 106.7M --digital orlando --digital-play HD2
+```
+
+400 kS/s or more are needed around the station.
+
+- CDR: `beijing-701.wav` (48 kHz stereo) and `beijing-701.dra` (as received: DRA audio, GB/T 22726, with its DRA+ extension). The first second is mono and muffled, until the extension's header comes. Supported: transmission mode 1, spectrum mode 9, QPSK, LDPC 3/4. Programme names, if any, are in the electronic service guide, which is detected but not decoded.
+- HD Radio: `orlando-HD1.wav` (44.1 kHz stereo) and so on. The first second is muffled too. Supported: FM hybrid modes MP1, MP2, MP3 and MP11; not the all-digital modes, nor data services.
+
 ### Band Scan (Naive Signal Ranking)
 
 Quickly sweep a frequency range and rank channels by a fast RF score with optional RDS confirmation.
