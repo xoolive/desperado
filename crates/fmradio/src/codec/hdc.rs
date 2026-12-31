@@ -1,8 +1,9 @@
 //! HDC, the audio coding of HD Radio: AAC-LC at 22.05 kHz with another header,
 //! and spectral band replication up to 44.1 kHz.
 //!
-//! HDC has no public specification. The layout of its headers (this file only)
-//! comes from the author's earlier `hdradio-syom` crate.
+//! HDC has no public specification. The author worked out the layout of its
+//! headers (this file only) by hand, without the code of nrsc5, for the earlier
+//! `hdradio-syom` crate.
 
 use super::bits::BitReader;
 use super::filterbank::Filterbank;
