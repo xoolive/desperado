@@ -833,7 +833,7 @@ dependencies = [
 
 [[package]]
 name = "dabradio"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "clap 4.6.10",
  "crossbeam-channel",
@@ -925,7 +925,7 @@ dependencies = [
 
 [[package]]
 name = "desperado"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "approx 0.7.2",
  "async-compression",
@@ -956,7 +956,7 @@ dependencies = [
 
 [[package]]
 name = "desperado-ffi"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "chrono",
  "crossbeam-channel",
@@ -1193,7 +1193,7 @@ checksum = "8ce81f49ae8a0482e4c55ea62ebbd7e5a686af544c00b9d090bba3ff9be97b3d"
 
 [[package]]
 name = "fmradio"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "approx 0.7.2",
  "clap 4.6.10",
@@ -2774,7 +2774,7 @@ dependencies = [
 
 [[package]]
 name = "rs-hackrf"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "nusb",
  "thiserror 2.0.28",
@@ -2784,7 +2784,7 @@ dependencies = [
 
 [[package]]
 name = "rs-rtl"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "nusb",
  "thiserror 2.0.28",
@@ -2794,7 +2794,7 @@ dependencies = [
 
 [[package]]
 name = "rs-spy"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "num-complex",
  "nusb",
@@ -3845,7 +3845,7 @@ dependencies = [
 
 [[package]]
 name = "voracious"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "biquad",
  "chrono",
@@ -3867,7 +3867,7 @@ dependencies = [
 
 [[package]]
 name = "voracious-ffi"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "desperado",
  "rs-rtl",
