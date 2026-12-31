@@ -42,6 +42,10 @@
 - voracious: time of an ILS WAV named after its date and time without dashes (it was that of the decoding), and strong idents, which the removal of a residual carrier could erase. WAV files of an ILS must be at 48 kHz: others gave a wrong DDM. ([#82])
 - voracious: ident of ILS localizers. In WAV files, the filter meant for 1020 Hz was centred on 166 Hz, because of rounded coefficients, and idents were read from the 150 Hz tone. Idents of 2 to 4 letters are now read whole, between two silences (`morse::decode_ils_ident`), when several thresholds agree; the decoder made for VORs rejected those ending with a short letter, such as `NSA` or `TBN`. ([#82])
 
+### Dependencies
+
+- Update `tinyaudio` to 2.0, `viuer` to 0.15, `base64` to 0.23, `oxideav-mp2` to 0.0.13, and all compatible versions (`rubato` 5.2, `nusb` 0.2.11, `tokio` 1.55, `zstd` 0.14.6).
+
 ## [0.6.0] - 2026-12-05
 
 ### Added

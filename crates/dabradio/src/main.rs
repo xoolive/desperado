@@ -702,6 +702,7 @@ fn draw_tui_image(path: &str, area: Rect) {
         truecolor: true,
         use_kitty: true,
         use_iterm: false,
+        ..Default::default()
     };
     let _ = viuer::print_from_file(path, &cfg);
 }
@@ -1970,6 +1971,7 @@ fn show_image_in_terminal(
         truecolor: true,
         use_kitty: true,
         use_iterm: false,
+        ..Default::default()
     };
 
     viuer::print_from_file(&path, &cfg)?;
