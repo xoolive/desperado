@@ -1,10 +1,12 @@
-# Voracious - VOR Signal Decoder
+# Voracious - VOR, ILS and DME decoder
 
-A Rust library and CLI tool for decoding VHF Omnidirectional Range (VOR) navigation signals used in aviation.
+A Rust library and CLI tool for decoding the radio navigation signals used in aviation: VHF Omnidirectional Range (VOR), ILS localizers and DME.
 
 ## Features
 
 - Decode VOR signals from I/Q sample files or live SDR devices
+- Measure the deviation from the axis of an ILS localizer (DDM)
+- Receive the pulses and the ident of a DME, or the interrogations of aircraft
 - Extract VOR radial (bearing) using the VORtrack phase-tracking algorithm
 - Decode the Morse station identifier (e.g. `KLO`, `ARL`)
 - Signal quality metrics per window (SNR, clipping, lock quality, radial variance)
@@ -102,14 +104,17 @@ voracious "soapy://driver=rtlsdr?freq=114.85M&rate=1.8M" --vor-freq 114.85
 
 | Flag | Default | Description |
 |------|---------|-------------|
-| `--vor-freq` | required | VOR station frequency (`116M`, or bare MHz); repeat for several |
+| `--vor-freq` | – | VOR station frequency (`116M`, or bare MHz); repeat for several. One of this, `--ils-freq` and `--dme` is required |
+| `--ils-freq` | – | ILS localizer frequency |
+| `--dme` | – | DME or TACAN, by its channel (`98Y`) or the frequency of its VOR or ILS (`115.15M`) |
+| `--dme-side` | auto | `ground` (or `up`): the station; `aircraft` (or `down`): interrogations |
 | `--center-freq` | auto | SDR center frequency in MHz (inferred from gqrx filenames) |
 | `--sample-rate` | 1800000 | Sample rate in Hz |
 | `--format` | cf32 | I/Q format: `cu8`, `cs8`, `cs16`, `cf32` |
 | `--window` | 3.0 | Radial calculation window in seconds |
 | `--morse-window` | 15.0 | Audio buffer size for Morse decoding in seconds |
 | `--debug-morse` | off | Include Morse decode attempt details in JSON output |
-| `--audio [FREQ]` | off | Play a VOR's audio (the first, or FREQ) |
+| `--audio [FREQ]` | off | Play the Morse ident of the ILS, of the DME, or of a VOR (the first, or FREQ) |
 | `--jsonl`, `--wav`, `--iq` | off | Keep each VOR's radials, audio, I/Q in DIR (one directory) |
 
 Feature flags (all enabled by default):
@@ -132,7 +137,9 @@ One JSON line per radial window (default every 3 seconds):
     "snr_30hz_db": 36.89,
     "snr_9960hz_db": 15.7,
     "lock_quality": "9.72e-2",
-    "radial_variance": "1.00e0"
+    "radial_variance": "1.00e0",
+    "level_dbfs": -16.18,
+    "noise_floor_dbfs": -44.25
   },
   "ident": "ARL"
 }
@@ -160,13 +167,66 @@ voracious gqrx_20251107_182558_116000000_1800000_fc.raw --vor-freq 116 \
 | `snr_9960hz_db` | float (dB) | SNR of the 9960 Hz VOR subcarrier | `6–20+ dB` | near `0` or negative |
 | `lock_quality` | scientific string, `0–1` | Phase coherence between variable and reference 30 Hz tones | near `1` | near `0` |
 | `radial_variance` | scientific string, `0–1` | Short-term spread of recent radial outputs | near `0` (stable) | large (jittery) |
+| `level_dbfs` | float (dBFS) | Mean power in the VOR's channel (I/Q inputs only) | well above the noise floor | near the noise floor |
+| `noise_floor_dbfs` | float (dBFS) | Noise power over the ±11 kHz of a VOR (I/Q inputs only) | steady | rising with a constant gain: interference |
+
+### ILS Localizer
+
+```bash
+voracious rtlsdr:// --ils-freq 110.7M --window 1
+
+# With the sound of the ident
+voracious rtlsdr:// --ils-freq 110.7M --window 1 --audio
+```
+
+Each frame tells whether the localizer was received (`valid`) and how, in its own `signal_quality`. Without a usable signal, `valid` is `false` and `side` is `Unknown`: `ddm` then means nothing. `valid` describes the reception; it is not a navigation flag.
+
+`ddm` is the deviation as ICAO defines it, `m90 − m150` as a fraction of the carrier: positive on the left of the centreline, `0.155` at the needle's full scale.
+
+Demodulated audio (WAV) has lost the carrier. `ddm`, `mod_90_pct` and `mod_150_pct` are then scaled to the nominal sum of the depths, 40 %, and `ddm_estimated` is `true`: the side and the crossing of the centreline are reliable, the scale is approximate.
+
+| Field | Meaning | Good | Bad |
+|-------|---------|------|-----|
+| `snr_90hz_db`, `snr_150hz_db` | SNR of each tone, over the 10 Hz around it; `-30` when lost in the noise or unavailable | `> 15 dB` | the stronger one below `6 dB`: not valid |
+| `modulation_sum_pct` | Sum of the two modulation depths (I/Q inputs only) | near the nominal `40` | below `10` or above `70`: not valid |
+| `ddm_std` | Spread of the DDM within the window (0.2 s pieces): noise, multipath and movement | near `0` | large |
+| `clipping_ratio` | Fraction of I/Q samples hitting the ADC ceiling (I/Q inputs only) | `0` | `> 0.01` |
+| `level_dbfs` | Mean power in the channel (I/Q inputs only) | | |
+
+### DME and TACAN
+
+```bash
+# The ident of the station, with its sound
+voracious gqrx_20251107_183809_1194000000_1800000_fc.raw --dme 116.0 --window 1 --audio
+
+# Live: the station, then the aircraft that interrogate it
+voracious "rtlsdr://0?rate=2.4M&gain=20" --dme 98Y
+voracious "rtlsdr://0?rate=2.4M&gain=20" --dme 98Y --dme-side aircraft
+```
+
+Aircraft and stations send on two frequencies, 63 MHz apart, neither of which is that of the VOR: channel 98Y (115.15 MHz) is 1059 MHz for the station and 1122 MHz for aircraft. The side is known from the centre of the recording. Give at least 1 MS/s.
+
+A frame has the `channel`, the `side`, `pairs_per_second`, the `ident`, and `valid`: whether these are the pulses of a DME, not noise. There is no distance: it takes the time between an interrogation and its reply. The bearing of a TACAN is not decoded.
+
+- The ident is sent every 40 s at most: let it run for a minute.
+- A station sends some 700 to 800 pairs per second even without aircraft, and up to 2700 with many.
+
+| Field of `signal_quality` | Meaning |
+|-------|---------|
+| `level_dbfs`, `noise_floor_dbfs`, `snr_db` | Power of the pulses at their peak, and of the noise between them |
+| `level_range_dbfs` | Power that 10 % and 90 % of the pairs stay below: close for a DME station, apart for a TACAN or several aircraft |
+| `spacing_us`, `spacing_spread_us` | Time between the pulses of a pair (12 µs for X channels; 30 µs from the station and 36 µs from aircraft for Y channels), and its spread: below `0.1` on a good signal, `0.5` for noise |
+| `frequency_offset_hz` | Distance of the carrier to its nominal frequency, receiver included |
+| `clipping_ratio` | Fraction of I/Q samples hitting the ADC ceiling |
 
 ## Library Usage
 
-```rust
-use voracious::{IqSource, IqFormat};
+The documentation of the crate has an example for each use, ILS and DME included.
 
-let source = IqSource::new(
+```rust
+use voracious::{IqFormat, VorSource};
+
+let source = VorSource::new(
     "samples.cf32",
     1_800_000,     // sample rate (Hz)
     IqFormat::Cf32,
@@ -219,6 +279,7 @@ src/
 └── decoders/
     ├── mod.rs          — module coordinator and re-exports
     ├── vor.rs          — VorDemodulator, VORtrack radial algorithm, DSP pipeline
+    ├── dme.rs          — DME channels, pairs of pulses and ident
     └── morse.rs        — generic Morse ident parser (reusable for NDB, ILS, DME)
 ```
 

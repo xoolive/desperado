@@ -74,16 +74,16 @@ SId      Label                SubCh  Bitrate    Protection
   --output frames.bin --no-audio
 ```
 
-### Live SDR sources (Phase 6)
+### Live SDR sources
 
 ```bash
-# RTL-SDR (build with --features rtlsdr)
+# RTL-SDR
 ./target/release/dabradio rtlsdr:// --channel 12A --service "FIP"
 
 # SoapySDR (build with --features soapy)
 ./target/release/dabradio soapy://driver=rtlsdr --channel 12A --service "FIP"
 
-# Airspy (build with --features airspy)
+# Airspy
 ./target/release/dabradio airspy://0 --channel 12A --service "FIP"
 ```
 
@@ -93,7 +93,10 @@ If `freq`/`rate` are not provided in the URI query, `dabradio` injects them from
 
 ```bash
 # JSON service listing
-./target/release/dabradio recording.cu8 --channel 12A --json
+./target/release/dabradio recording.cu8 --channel 12A --list --json
+
+# The sound, as a WAV file
+./target/release/dabradio recording.cu8 --channel 12A --service "FIP" --wav fip.wav --no-audio
 
 # Limit frame processing (useful for testing)
 ./target/release/dabradio recording.cu8 --channel 12A --max-frames 100
@@ -105,7 +108,8 @@ If `freq`/`rate` are not provided in the URI query, `dabradio` injects them from
 # DLS text metadata is printed while decoding a service
 ./target/release/dabradio recording.cu8 --channel 12A --service "FIP"
 
-# Extract MOT slideshow images to directory (album art, cover art, etc.)
+# Extract MOT slideshow images to an existing directory (album art, cover art, etc.)
+mkdir -p /tmp/fip_slides
 ./target/release/dabradio recording.cu8 --channel 12A --service "FIP" \
   --slideshow /tmp/fip_slides
 
@@ -159,13 +163,22 @@ OPTIONS:
             Disable audio output to soundcard
 
     --slideshow <DIR>
-            Extract MOT slideshow images to directory
+            Extract MOT slideshow images to an existing directory
 
     --max-frames <MAX_FRAMES>
             Maximum number of OFDM frames to process [default: 0 = unlimited]
 
-    --bypass-deinterleave
-            Debug: skip time de-interleaving in MSC (testing only)
+    --wav <WAV>
+            Output decoded audio to a WAV file
+
+    --sample-rate <RATE>, --center-freq <HZ>
+            Of a recording, when its name does not tell
+
+    --list-channels
+            List the Band III channels and exit
+
+    --tui
+            Dashboard
 
     -h, --help
             Print help information
@@ -295,10 +308,10 @@ DAB uses 2.048 MHz sample rate. Ensure your recordings are at exactly 2048000 sa
 
 ## Debugging
 
-Enable trace-level logging to see frequency estimation and synchronization details:
+Details of the audio pipeline:
 
 ```bash
-RUST_LOG=trace ./target/release/dabradio recording.cu8 --channel 12A --max-frames 5
+./target/release/dabradio recording.cu8 --channel 12A --service "FIP" --debug-audio
 ```
 
 Key debug output:

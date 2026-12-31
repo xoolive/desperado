@@ -1,6 +1,6 @@
 //! I/Q source handling for ILS localizer signal processing.
 //!
-//! Mirrors the structure of the VOR module but drives [`IlsLocalizerDemodulator`]
+//! Mirrors the structure of the VOR module but drives [`IlsProcessor`]
 //! and emits [`IlsFrame`] values instead of `VorRadial`.
 //!
 //! # Processing Pipeline
@@ -8,8 +8,8 @@
 //! ```text
 //! cf32 IQ file / device
 //!   → freq-shift (carrier offset)
-//!   → AM envelope
-//!   → decimate 200× → 9 kHz audio rate
+//!   → channel filter → carrier search (±8 kHz) → ±1.5 kHz filter
+//!   → synchronous AM detection → 9 kHz audio rate
 //!   ├─ BPF 80–100 Hz  → Hilbert envelope → env_90  ┐
 //!   └─ BPF 140–160 Hz → Hilbert envelope → env_150 ┘→ DDM per window
 //!   └─ BPF 900–1100 Hz → envelope → Morse ident (every 15 s)
@@ -19,7 +19,6 @@
 //!
 //! One [`IlsFrame`] per 1-second audio window (9000 samples at 9 kHz).
 
-use std::collections::HashMap;
 use std::io;
 use std::path::Path;
 
@@ -27,10 +26,7 @@ use super::input::IqInput;
 use desperado::IqFormat;
 
 use crate::audio::AudioOutput;
-use crate::decoders::ils_loc::{
-    IlsFrame, IlsLocalizerDemodulator, IlsMorseCandidate, IlsMorseDebugInfo, compute_ddm,
-};
-use crate::decoders::metrics;
+use crate::decoders::{IlsFrame, IlsProcessor};
 use crate::device_uri::is_device_uri;
 use crate::timestamp_helpers::{resolve_file_start_unix, unix_now_seconds};
 
@@ -42,26 +38,15 @@ enum TimestampBase {
 }
 
 /// Iterator that reads raw I/Q data and emits decoded [`IlsFrame`] measurements.
+/// See [an example](crate#ils-the-deviation-from-the-axis).
 pub struct IlsLocalizerSource {
     source: IqInput,
-    demodulator: IlsLocalizerDemodulator,
+    processor: IlsProcessor,
+    sample_rate: f64,
     ils_frequency: f64,
     center_frequency: f64,
     sample_count: usize,
-    /// Samples per 1-second DDM window at audio rate.
-    window_samples: usize,
-    /// Samples in the Morse decode accumulator (15 seconds).
-    morse_window_samples: usize,
-    // Accumulation buffers (audio rate)
-    env_90_buf: Vec<f64>,
-    env_150_buf: Vec<f64>,
-    audio_buf: Vec<f64>,
-    morse_audio_buf: Vec<f64>,
     timestamp_base: TimestampBase,
-    /// Most-recently decoded ident (persists across windows).
-    current_ident: Option<String>,
-    debug_morse: bool,
-    all_tokens_history: Vec<String>,
     audio_output: Option<AudioOutput>,
 }
 
@@ -109,27 +94,19 @@ impl IlsLocalizerSource {
             })
         };
 
-        let demodulator = IlsLocalizerDemodulator::new(sample_rate);
-        let audio_rate = demodulator.audio_rate();
-        let window_samples = (window_seconds * audio_rate).round() as usize;
-        let morse_window_samples = (morse_window_seconds * audio_rate).round() as usize;
-
         Ok(Self {
             source,
-            demodulator,
+            processor: IlsProcessor::new(
+                sample_rate,
+                window_seconds,
+                morse_window_seconds,
+                debug_morse,
+            ),
+            sample_rate: f64::from(sample_rate),
             ils_frequency: ils_freq_mhz * 1e6,
             center_frequency: center_freq_mhz * 1e6,
             sample_count: 0,
-            window_samples,
-            morse_window_samples,
-            env_90_buf: Vec::new(),
-            env_150_buf: Vec::new(),
-            audio_buf: Vec::new(),
-            morse_audio_buf: Vec::new(),
             timestamp_base,
-            current_ident: None,
-            debug_morse,
-            all_tokens_history: Vec::new(),
             audio_output: None,
         })
     }
@@ -152,120 +129,25 @@ impl Iterator for IlsLocalizerSource {
                 None => return None,
             };
 
-            let freq_offset = self.ils_frequency - self.center_frequency;
             self.sample_count += samples.len();
-
-            let (env_90, env_150, audio) = self.demodulator.demodulate(&samples, freq_offset);
-
-            self.env_90_buf.extend(&env_90);
-            self.env_150_buf.extend(&env_150);
-            self.audio_buf.extend(&audio);
-            self.morse_audio_buf.extend(&audio);
-
-            // Stream filtered audio samples to soundcard if audio output is enabled
-            if let Some(ref mut audio_out) = self.audio_output
-                && let Err(e) = audio_out.write_morse(&audio, self.demodulator.audio_rate())
+            let offset = self.ils_frequency - self.center_frequency;
+            let audio = self.processor.push(&samples, offset);
+            if let Some(output) = self.audio_output.as_mut()
+                && let Err(e) = output.write_morse(&audio, self.processor.audio_rate())
             {
                 return Some(Err(e));
             }
 
-            if self.audio_buf.len() >= self.window_samples {
-                // Compute DDM for this window
-                let ddm_result = compute_ddm(
-                    &self.env_90_buf[..self.window_samples.min(self.env_90_buf.len())],
-                    &self.env_150_buf[..self.window_samples.min(self.env_150_buf.len())],
-                    &self.audio_buf[..self.window_samples],
-                );
-
-                let ddm_data = match ddm_result {
-                    Ok(result) => (
-                        result.ddm,
-                        result.mod_90_hz,
-                        result.mod_150_hz,
-                        result.carrier_strength,
-                    ),
-                    Err(_) => (0.0, 0.0, 0.0, 0.0),
-                };
-                let (ddm, mod_90_pct, mod_150_pct, signal_strength) = ddm_data;
-
-                // Try Morse decode if accumulator is large enough
-                let mut morse_debug = None;
-                if self.morse_audio_buf.len() >= self.morse_window_samples {
-                    let (ident_single, tokens, attempts) =
-                        self.demodulator.decode_ident(&self.morse_audio_buf);
-                    self.all_tokens_history.extend(tokens);
-
-                    // Use the decoded ident if available, otherwise keep current
-                    if let Some(ref ident) = ident_single {
-                        self.current_ident = Some(ident.clone());
-                    }
-
-                    if self.debug_morse {
-                        let mut counts: HashMap<String, usize> = HashMap::new();
-                        for token in &self.all_tokens_history {
-                            let t = token.to_uppercase();
-                            if t.len() == 3 && t.chars().all(|c| c.is_ascii_alphabetic()) {
-                                *counts.entry(t).or_insert(0) += 1;
-                            }
-                        }
-
-                        let total_count: usize = counts.values().sum();
-                        let mut candidates: Vec<IlsMorseCandidate> = counts
-                            .into_iter()
-                            .map(|(token, count)| IlsMorseCandidate {
-                                token,
-                                count,
-                                confidence: if total_count > 0 {
-                                    count as f64 / total_count as f64
-                                } else {
-                                    0.0
-                                },
-                            })
-                            .collect();
-
-                        candidates.sort_by(|a, b| {
-                            b.count.cmp(&a.count).then_with(|| a.token.cmp(&b.token))
-                        });
-
-                        morse_debug = Some(IlsMorseDebugInfo {
-                            candidates,
-                            total_tokens: self.all_tokens_history.len(),
-                            decode_attempts: attempts,
-                        });
-                    }
-
-                    // Slide the Morse window forward by half its length
-                    let keep = self.morse_window_samples / 2;
-                    if self.morse_audio_buf.len() > self.morse_window_samples + keep {
-                        self.morse_audio_buf.drain(0..keep);
-                    }
+            let timestamp = match self.timestamp_base {
+                TimestampBase::FileStartUnix(t0) => {
+                    t0 + self.sample_count as f64 / self.sample_rate
                 }
-
-                let elapsed = self.sample_count as f64 / self.demodulator.sample_rate;
-                let timestamp = match self.timestamp_base {
-                    TimestampBase::FileStartUnix(t0) => t0 + elapsed,
-                    TimestampBase::LiveWallClock => unix_now_seconds(),
-                };
-
-                let frame = IlsFrame::new(
-                    metrics::round_decimals(timestamp, 5),
-                    self.ils_frequency / 1e6,
-                    metrics::round_decimals(ddm, 4),
-                    metrics::round_decimals(mod_90_pct, 2),
-                    metrics::round_decimals(mod_150_pct, 2),
-                    metrics::round_decimals(signal_strength, 4),
-                    self.current_ident.clone(),
-                )
-                .with_morse_debug(morse_debug);
-
-                // Consume the processed window, keeping any overflow
-                self.audio_buf
-                    .drain(0..self.window_samples.min(self.audio_buf.len()));
-                self.env_90_buf
-                    .drain(0..self.window_samples.min(self.env_90_buf.len()));
-                self.env_150_buf
-                    .drain(0..self.window_samples.min(self.env_150_buf.len()));
-
+                TimestampBase::LiveWallClock => unix_now_seconds(),
+            };
+            if let Some(frame) = self
+                .processor
+                .take_frame(timestamp, self.ils_frequency / 1e6)
+            {
                 return Some(Ok(frame));
             }
         }

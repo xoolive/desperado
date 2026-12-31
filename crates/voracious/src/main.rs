@@ -1,13 +1,14 @@
-//! VOR/ILS signal decoder CLI
+//! VOR/ILS/DME signal decoder CLI
 
 use clap::Parser;
 use std::path::PathBuf;
+use voracious::decoders::{DmeChannel, DmeProcessor, DmeSide};
 use voracious::receiver::{DumpOptions, MultiVorSource, ReceiverConfig, plan_center};
-use voracious::{IqFormat, WavIlsLocalizerSource, WavVorSource};
+use voracious::{DmeSource, IqFormat, WavIlsLocalizerSource, WavVorSource};
 
 #[derive(Parser)]
 #[command(name = "voracious")]
-#[command(about = "VOR/ILS signal decoder for aviation navigation", long_about = None)]
+#[command(about = "VOR/ILS/DME signal decoder for aviation navigation", long_about = None)]
 struct Cli {
     /// Recording (.raw/.iq/.sdriq, optionally .zst), WAV audio, or SDR URI
     input: PathBuf,
@@ -30,6 +31,17 @@ struct Cli {
     #[arg(long, value_parser = parse_frequency_mhz)]
     ils_freq: Option<f64>,
 
+    /// DME or TACAN: its channel (98Y) or the frequency of its VOR or
+    /// localizer (115.15M). From I/Q recordings or SDRs only.
+    #[arg(long, value_name = "CHANNEL|FREQ")]
+    dme: Option<DmeChannel>,
+
+    /// Whose pulses to receive: ground (the station: ident, replies) or
+    /// aircraft (interrogations), 63 MHz apart. Taken from the RF center if
+    /// it is known, else ground
+    #[arg(long, value_name = "SIDE", value_parser = parse_side, requires = "dme")]
+    dme_side: Option<DmeSide>,
+
     /// RF center override: e.g. 114.647M; inferred from metadata/URI otherwise
     #[arg(short, long, value_parser = parse_frequency_mhz)]
     center_freq: Option<f64>,
@@ -46,8 +58,8 @@ struct Cli {
     #[arg(long)]
     debug_morse: bool,
 
-    /// Play a VOR's Morse ident on the soundcard: the first VOR, or the one
-    /// given (`--audio 115.3M`)
+    /// Play the Morse ident on the soundcard: the ILS's, the first VOR's, or
+    /// DME's, or that of the VOR given (`--audio 115.3M`)
     #[arg(long, num_args = 0..=1, value_parser = parse_frequency_mhz)]
     audio: Option<Option<f64>>,
 
@@ -91,17 +103,14 @@ impl Cli {
 fn main() -> Result<(), Box<dyn std::error::Error>> {
     let cli = Cli::parse();
 
-    // Validate that exactly one of --vor-freq or --ils-freq is specified
-    match (cli.vor_freq.is_empty(), cli.ils_freq) {
-        (false, Some(_)) => {
-            eprintln!("Error: specify either --vor-freq or --ils-freq, not both");
-            std::process::exit(1);
-        }
-        (true, None) => {
-            eprintln!("Error: specify either --vor-freq or --ils-freq");
-            std::process::exit(1);
-        }
-        _ => {}
+    let kinds = [
+        !cli.vor_freq.is_empty(),
+        cli.ils_freq.is_some(),
+        cli.dme.is_some(),
+    ];
+    if kinds.iter().filter(|&&given| given).count() != 1 {
+        eprintln!("Error: specify one of --vor-freq, --ils-freq and --dme");
+        std::process::exit(1);
     }
     let dumps = cli.dumps()?;
 
@@ -109,14 +118,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     let is_wav = input_str.ends_with(".wav") || input_str.ends_with(".WAV");
     let is_device_uri = voracious::device_uri::is_device_uri(&input_str);
 
-    if cli.audio.is_some() && is_wav && cli.ils_freq.is_some() {
-        return Err("--audio is not supported for ILS WAV inputs".into());
-    }
     if is_wav && cli.vor_freq.len() > 1 {
         return Err("a WAV holds one VOR's audio: give one -v".into());
     }
-    if (is_wav || cli.ils_freq.is_some()) && !dumps.is_empty() {
+    if (is_wav || cli.ils_freq.is_some() || cli.dme.is_some()) && !dumps.is_empty() {
         return Err("--jsonl, --wav and --iq apply to VORs from I/Q recordings or SDRs".into());
+    }
+
+    if is_wav && cli.dme.is_some() {
+        return Err("a DME sends pulses, not a sound: give an I/Q recording".into());
+    }
+    if cli.dme.is_some() && !(cli.window.is_finite() && cli.window >= 0.1) {
+        return Err("--window must be at least 0.1 s".into());
     }
 
     // Setup audio output if enabled via --audio flag
@@ -141,13 +154,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     // Handle WAV files separately (no need for sample-rate or center-freq)
     if is_wav {
         if let Some(ils_freq) = cli.ils_freq {
-            let source = WavIlsLocalizerSource::new(
+            let mut source = WavIlsLocalizerSource::new(
                 &cli.input,
                 ils_freq,
                 cli.window,
                 cli.morse_window,
                 cli.debug_morse,
             )?;
+            if let Some(audio) = audio_output {
+                source.set_audio_output(audio);
+            }
 
             for result in source {
                 println!("{}", serde_json::to_string(&result?)?);
@@ -173,6 +189,30 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let (sample_rate, center_freq, iq_format) = resolve_iq_settings(&cli)?;
+
+    if let Some(channel) = cli.dme {
+        let side = dme_side(&cli, channel, sample_rate, center_freq)?;
+        let mut source = DmeSource::new(
+            &cli.input,
+            sample_rate,
+            iq_format,
+            channel,
+            side,
+            center_freq,
+            cli.window,
+            cli.morse_window,
+        )?;
+        if let Some(audio) = audio_output {
+            if side == DmeSide::Aircraft {
+                return Err("aircraft send no ident: --audio takes --dme-side ground".into());
+            }
+            source.set_audio_output(audio);
+        }
+        for result in source {
+            println!("{}", serde_json::to_string(&result?)?);
+        }
+        return Ok(());
+    }
 
     // Route to VOR or ILS decoder
     if !cli.vor_freq.is_empty() {
@@ -268,6 +308,32 @@ fn parse_sample_rate(input: &str) -> Result<u32, String> {
     Ok(rate)
 }
 
+/// `up` and `down` are said of the pulses' way, as for 1030 and 1090 MHz.
+fn parse_side(input: &str) -> Result<DmeSide, String> {
+    match input.to_ascii_lowercase().as_str() {
+        "ground" | "up" => Ok(DmeSide::Ground),
+        "aircraft" | "down" => Ok(DmeSide::Aircraft),
+        _ => Err("expected ground (or up), or aircraft (or down)".into()),
+    }
+}
+
+/// The side asked for, or the only one that the captured band holds.
+fn dme_side(cli: &Cli, channel: DmeChannel, rate: u32, center: f64) -> Result<DmeSide, String> {
+    let half_band = f64::from(rate) / 2e6 - DmeProcessor::HALF_WIDTH / 1e6;
+    let received = channel.side_within(center, half_band);
+    match (received, cli.dme_side) {
+        (Some(side), None) => Ok(side),
+        (Some(side), Some(asked)) if side == asked => Ok(side),
+        _ => Err(format!(
+            "channel {channel}: the station sends on {} MHz and aircraft on {} MHz, \
+             but {} MHz around {center} MHz are received",
+            channel.frequency_mhz(DmeSide::Ground),
+            channel.frequency_mhz(DmeSide::Aircraft),
+            f64::from(rate) / 1e6,
+        )),
+    }
+}
+
 fn resolve_iq_settings(cli: &Cli) -> Result<(u32, f64, IqFormat), Box<dyn std::error::Error>> {
     let input = cli.input.to_string_lossy();
     let live = voracious::device_uri::is_device_uri(&input);
@@ -297,9 +363,18 @@ fn resolve_iq_settings(cli: &Cli) -> Result<(u32, f64, IqFormat), Box<dyn std::e
     if !cli.vor_freq.is_empty() && rate < 48_000 {
         return Err("I/Q sample rate must be at least 48k for the navigation passbands".into());
     }
-    let navs: Vec<f64> = cli.vor_freq.iter().copied().chain(cli.ils_freq).collect();
+    if cli.dme.is_some() && rate < DmeProcessor::MIN_SAMPLE_RATE {
+        return Err("I/Q sample rate must be at least 1M for the pulses of a DME".into());
+    }
+    let dme = cli
+        .dme
+        .map(|channel| channel.frequency_mhz(cli.dme_side.unwrap_or(DmeSide::Ground)));
+    let navs: Vec<f64> = (cli.vor_freq.iter().copied())
+        .chain(cli.ils_freq)
+        .chain(dme)
+        .collect();
     if navs.is_empty() {
-        return Err("Select a VOR or ILS frequency".into());
+        return Err("Select a VOR, ILS or DME".into());
     }
     // Live, no centre given: between the VORs, clear of an RTL-SDR's DC spike.
     let planned = || {

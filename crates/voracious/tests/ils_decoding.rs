@@ -29,16 +29,14 @@
 //! |---------------------|------------------------------------|
 //! | Centre frequency    | 110.700 MHz                        |
 //! | Carrier offset      | −5000 Hz → effective 110.695 MHz   |
-//! | 90 Hz RMS           | 0.00246 (dominant tone)            |
-//! | 150 Hz RMS          | 0.00024                            |
-//! | DDM (normalised)    | ≈ +0.77 (strong left / fly-right)  |
+//! | 90 Hz modulation    | ≈ 17 % (dominant tone)             |
+//! | 150 Hz modulation   | ≈ 4 %                              |
+//! | DDM                 | ≈ +0.13 (left / fly-right)         |
 //! | Audio rate          | 9000 Hz (decimate 200×)            |
 //! | Recording duration  | ≈ 5.8 s                            |
 
 use std::path::Path;
 use voracious::decoders::ils_loc::{IlsLocalizerDemodulator, IlsSide, compute_ddm};
-#[cfg(feature = "test-fixtures")]
-use voracious::dsp_utils::hilbert_transform;
 
 const ILS_AUDIO_RATE: f64 = 9_000.0;
 
@@ -138,9 +136,7 @@ fn demodulate_ils_fixture() -> Option<(Vec<f64>, Vec<f64>, Vec<f64>)> {
 
 /// DDM from the ILS capture should be non-zero with a clear tone imbalance.
 ///
-/// The Python analysis predicted DDM ≈ +0.77 (90 Hz dominant), but the actual
-/// decoded value is ≈ −0.16 (150 Hz slightly dominant), which is consistent with
-/// an off-axis capture to the right of the centreline.  The key assertions are:
+/// About +0.13 (90 Hz dominant): left of the centreline.  The key assertions are:
 /// - |DDM| > 0.05 (clear imbalance, not noise)
 /// - Both tone modulation depths are non-zero
 /// - Signal strength is non-trivial
@@ -238,7 +234,6 @@ fn test_ils_per_second_ddm_consistent() {
 /// Fixture-based test: load pre-extracted envelope file and verify DDM is consistent
 /// with the full IQ pipeline result.  This is faster than re-running the full DSP chain.
 #[test]
-#[ignore]
 #[cfg(feature = "test-fixtures")]
 fn test_ils_fixture_envelope_ddm() {
     let path = fixture_path(ILS_STEM, "envelope");
@@ -252,23 +247,8 @@ fn test_ils_fixture_envelope_ddm() {
     let envelope = load_f32(&path);
     assert!(!envelope.is_empty(), "envelope fixture is empty");
 
-    // Recompute env_90 and env_150 from the envelope using the same filters IlsLocalizerDemodulator uses
-    use desperado::dsp::filters::ButterworthFilter;
-
-    let mut bpf_90 = ButterworthFilter::bandpass(80.0, 100.0, ILS_AUDIO_RATE, 4);
-    let mut bpf_150 = ButterworthFilter::bandpass(140.0, 160.0, ILS_AUDIO_RATE, 4);
-
-    let tone_90 = bpf_90.filter(&envelope);
-    let env_90: Vec<f64> = hilbert_transform(&tone_90)
-        .iter()
-        .map(|c| c.norm())
-        .collect();
-
-    let tone_150 = bpf_150.filter(&envelope);
-    let env_150: Vec<f64> = hilbert_transform(&tone_150)
-        .iter()
-        .map(|c| c.norm())
-        .collect();
+    let (env_90, env_150, _) =
+        IlsLocalizerDemodulator::new_at_audio_rate(ILS_AUDIO_RATE).demodulate_audio(&envelope);
 
     let result = compute_ddm(&env_90, &env_150, &envelope).expect("compute_ddm failed");
 
@@ -277,10 +257,10 @@ fn test_ils_fixture_envelope_ddm() {
         result.ddm, result.mod_90_hz, result.mod_150_hz
     );
 
-    // DDM should be non-trivially non-zero (real signal, not noise)
+    // 17 % - 4 %, from the Fourier transform of the envelope
     assert!(
-        result.ddm.abs() > 0.05,
-        "fixture DDM should be |DDM| > 0.05, got {:.4}",
+        (0.10..0.17).contains(&result.ddm),
+        "fixture DDM should be about +0.13, got {:.4}",
         result.ddm
     );
     // Both tones must be detectable
@@ -297,6 +277,39 @@ fn test_ils_fixture_envelope_ddm() {
 // ── Edge cases (fast, always run) ────────────────────────────────────────────
 
 /// compute_ddm returns error for empty inputs.
+/// The quality metrics on a real localizer: Arlanda's 19R (NSA, 110.7 MHz).
+#[test]
+#[cfg(feature = "test-fixtures")]
+fn test_ils_fixture_quality() {
+    use voracious::decoders::compute_ils_quality;
+
+    let audio = load_f32(&fixture_path(ILS_STEM, "envelope"));
+    let mut demod = IlsLocalizerDemodulator::new_at_audio_rate(ILS_AUDIO_RATE);
+    let (env_90, env_150, _) = demod.demodulate_audio(&audio);
+    let window = ILS_AUDIO_RATE as usize;
+    // Without the first second, where the filters settle
+    for start in (window..audio.len() - window).step_by(window) {
+        let range = start..start + window;
+        let quality = compute_ils_quality(
+            &audio[range.clone()],
+            &env_90[range.clone()],
+            &env_150[range],
+            ILS_AUDIO_RATE,
+            Some(0.0),
+        );
+        println!("{quality:?}");
+        assert!(quality.is_valid(), "{quality:?}");
+        // 21 % of the carrier, from its Fourier transform
+        let sum = quality.modulation_sum_pct.unwrap();
+        assert!((18.0..27.0).contains(&sum), "{quality:?}");
+        // 90 Hz dominant, by some 13 dB
+        assert!(
+            quality.snr_90hz_db > quality.snr_150hz_db + 6.0,
+            "{quality:?}"
+        );
+    }
+}
+
 #[test]
 fn test_compute_ddm_empty_returns_error() {
     assert!(compute_ddm(&[], &[], &[]).is_err());

@@ -99,7 +99,8 @@ pub struct VorSignalQuality {
 /// Result of ILS DDM calculation.
 #[derive(Debug, Clone)]
 pub struct IlsDdmResult {
-    /// Difference in Depth of Modulation (-1.0 to +1.0)
+    /// Difference in Depth of Modulation: 90 Hz depth - 150 Hz depth, as a
+    /// fraction of the carrier (ICAO)
     /// Negative = right of center, Positive = left of center
     pub ddm: f64,
     /// 90 Hz modulation depth (0-100%)

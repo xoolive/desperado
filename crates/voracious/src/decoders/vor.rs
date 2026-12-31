@@ -222,7 +222,7 @@ pub fn channel_decimation(sample_rate: u32) -> u32 {
 /// times the *output* rate: about 50 M products per second at 1.8 MS/s,
 /// against 440 M for the two full-rate filters it replaces.
 #[derive(Debug, Clone)]
-struct DecimatingFir {
+pub(super) struct DecimatingFir {
     taps: Vec<f32>,
     factor: usize,
     /// The last `taps - 1` samples, for the next chunk.
@@ -236,8 +236,13 @@ impl DecimatingFir {
     const TRANSITION: f64 = 20_000.0;
 
     fn new(sample_rate: f64, factor: usize) -> Self {
-        let count = ((5.5 * sample_rate / Self::TRANSITION).ceil() as usize).max(3) | 1;
-        let fc = (Self::CUTOFF / sample_rate).min(0.5);
+        Self::with_band(sample_rate, factor, Self::CUTOFF, Self::TRANSITION)
+    }
+
+    /// Half the gain at `cutoff`, in the middle of a `transition` wide slope.
+    pub(super) fn with_band(sample_rate: f64, factor: usize, cutoff: f64, transition: f64) -> Self {
+        let count = ((5.5 * sample_rate / transition).ceil() as usize).max(3) | 1;
+        let fc = (cutoff / sample_rate).min(0.5);
         let middle = (count - 1) as f64 / 2.0;
         let mut taps: Vec<f64> = (0..count)
             .map(|n| {
@@ -261,7 +266,7 @@ impl DecimatingFir {
         }
     }
 
-    fn process(&mut self, input: &[Complex<f32>]) -> Vec<Complex<f32>> {
+    pub(super) fn process(&mut self, input: &[Complex<f32>]) -> Vec<Complex<f32>> {
         let span = self.taps.len();
         let mut buffer = std::mem::take(&mut self.history);
         buffer.extend_from_slice(input);
@@ -727,6 +732,12 @@ pub struct SignalQualityMetrics {
     pub snr_9960hz_db: f64,
     pub lock_quality: String,
     pub radial_variance: String,
+    /// Mean power in the channel, in dBFS (I/Q sources only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub level_dbfs: Option<f64>,
+    /// Noise power over the ±11 kHz of the VOR, in dBFS (I/Q sources only).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub noise_floor_dbfs: Option<f64>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

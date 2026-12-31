@@ -145,3 +145,31 @@ fn live_centre_lies_between_the_vors_clear_of_the_dc_spike() {
     let (_, center, _) = resolve_iq_settings(&one).unwrap();
     assert!((center - 116.0).abs() >= 0.03 - 1e-9);
 }
+
+#[test]
+fn a_dme_side_follows_from_the_center_received() {
+    let parse = |args: &[&str]| {
+        Cli::try_parse_from(["voracious"].iter().chain(args)).map_err(|e| e.to_string())
+    };
+    let side = |args: &[&str]| {
+        let cli = parse(args)?;
+        let (rate, center, _) = resolve_iq_settings(&cli).map_err(|e| e.to_string())?;
+        dme_side(&cli, cli.dme.unwrap(), rate, center)
+    };
+    let ground = "gqrx_20270101_100000_1059500000_2400000_fc.raw";
+    let aircraft = "gqrx_20270101_100000_1121500000_2400000_fc.raw";
+    assert_eq!(side(&[ground, "--dme", "98Y"]), Ok(DmeSide::Ground));
+    assert_eq!(side(&[ground, "--dme", "115.15M"]), Ok(DmeSide::Ground));
+    assert_eq!(side(&[aircraft, "--dme", "98Y"]), Ok(DmeSide::Aircraft));
+    assert!(side(&[aircraft, "--dme", "98Y", "--dme-side", "ground"]).is_err());
+    assert!(side(&[ground, "--dme", "107X"]).is_err());
+    // A device is tuned to the side wanted
+    let live = "rtlsdr://0?rate=2.4M";
+    assert_eq!(side(&[live, "--dme", "98Y"]), Ok(DmeSide::Ground));
+    assert_eq!(
+        side(&[live, "--dme", "98Y", "--dme-side", "down"]),
+        Ok(DmeSide::Aircraft)
+    );
+    assert!(side(&[ground, "--dme", "98Y", "-s", "900k"]).is_err());
+    assert!(parse(&[ground, "-v", "116M", "--dme-side", "up"]).is_err());
+}

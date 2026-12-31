@@ -831,7 +831,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
     tracing_subscriber::registry()
         .with(log_filter)
-        .with(tracing_subscriber::fmt::layer())
+        // The standard output is for the listings, JSON included
+        .with(tracing_subscriber::fmt::layer().with_writer(std::io::stderr))
         .init();
 
     if cli.list_channels {
