@@ -240,6 +240,9 @@ pub struct RtlSdr {
     tuner_xtal_freq: u32,
     /// Whether bias-T is forced on by EEPROM.
     force_bias_t: bool,
+    /// Whether bias-T was turned on, here or while streaming, to turn it off
+    /// when closed (not when the EEPROM forces it).
+    bias_t_on: Arc<AtomicBool>,
     /// Whether direct sampling is forced by EEPROM.
     force_direct_sampling: bool,
     /// Board identity derived during device enumeration.
@@ -302,6 +305,7 @@ impl RtlSdr {
             rtl_xtal_freq: DEF_RTL_XTAL_FREQ,
             tuner_xtal_freq: DEF_RTL_XTAL_FREQ,
             force_bias_t: false,
+            bias_t_on: Arc::new(AtomicBool::new(false)),
             force_direct_sampling: false,
             board_variant: device_info.board_variant,
         };
@@ -671,17 +675,11 @@ impl RtlSdr {
     ///
     /// Uses GPIO0 on the RTL2832U. If the EEPROM has force_bias_t set,
     /// bias-T cannot be disabled.
+    ///
+    /// The dongle would keep it on after the program ends: it is turned off when
+    /// the device is dropped. A program that is killed leaves it on.
     pub fn set_bias_t(&mut self, enable: bool) -> Result<()> {
-        let actual = enable || self.force_bias_t;
-        debug!(
-            "set_bias_t: requested={}, actual={} (force={})",
-            enable, actual, self.force_bias_t
-        );
-
-        self.dev.set_gpio_output(0)?;
-        self.dev.set_gpio_bit(0, actual)?;
-
-        Ok(())
+        set_bias_t(&self.dev, enable, self.force_bias_t, &self.bias_t_on)
     }
 
     // ── Streaming ───────────────────────────────────────────────────────────
@@ -740,6 +738,8 @@ impl RtlSdr {
         let dev_clone = self.dev.clone();
         let tuner_clone = self.tuner.clone();
         let rtl_xtal_freq = self.rtl_xtal_freq;
+        let force_bias_t = self.force_bias_t;
+        let bias_t_on = Arc::clone(&self.bias_t_on);
 
         // Spawn the streaming thread
         let handle = std::thread::Builder::new()
@@ -749,6 +749,8 @@ impl RtlSdr {
                     dev_clone,
                     tuner_clone,
                     rtl_xtal_freq,
+                    force_bias_t,
+                    bias_t_on,
                     tx,
                     stop_clone,
                     dropped_clone,
@@ -767,6 +769,23 @@ impl RtlSdr {
             thread: Some(handle),
         })
     }
+}
+
+/// Set bias-T, and note in `on` whether it is to be turned off when closing.
+fn set_bias_t(dev: &Device, enable: bool, force: bool, on: &AtomicBool) -> Result<()> {
+    let actual = enable || force;
+    debug!("set_bias_t: requested={enable}, actual={actual} (force={force})");
+
+    if enable && !force {
+        // Before the request, which may take effect and yet fail
+        on.store(true, Ordering::Relaxed);
+    }
+    dev.set_gpio_output(0)?;
+    dev.set_gpio_bit(0, actual)?;
+    if !enable {
+        on.store(false, Ordering::Relaxed);
+    }
+    Ok(())
 }
 
 /// Register operations in librtlsdr's baseband deinitialization sequence.
@@ -806,6 +825,12 @@ fn deinit_baseband(mut execute: impl FnMut(ShutdownStep) -> Result<()>) {
 
 impl Drop for RtlSdr {
     fn drop(&mut self) {
+        // Do not leave the antenna powered
+        if self.bias_t_on.load(Ordering::Relaxed)
+            && let Err(error) = self.set_bias_t(false)
+        {
+            warn!(%error, "could not turn bias-T off");
+        }
         debug!("RtlSdr::drop: powering off tuner and baseband");
         deinit_baseband(|step| match step {
             ShutdownStep::I2cRepeater(enabled) => self.dev.set_i2c_repeater(enabled),
@@ -833,6 +858,8 @@ enum StreamControl {
     SetGain(i32),
     /// Enable automatic gain.
     SetGainAuto,
+    /// Turn bias-T on or off.
+    SetBiasT(bool),
     /// Stop streaming.
     Stop,
 }
@@ -972,6 +999,13 @@ impl AsyncReadControlHandle {
             .map_err(|_| Error::NotStreaming)
     }
 
+    /// Request bias-T on or off during streaming; see [`RtlSdr::set_bias_t`].
+    pub fn set_bias_t(&self, enable: bool) -> Result<()> {
+        self.ctrl_tx
+            .send(StreamControl::SetBiasT(enable))
+            .map_err(|_| Error::NotStreaming)
+    }
+
     /// Stop the streaming session.
     pub fn stop(&self) {
         let _ = self.ctrl_tx.send(StreamControl::Stop);
@@ -1001,6 +1035,8 @@ fn streaming_thread(
     dev: Device,
     mut tuner: R82xx,
     rtl_xtal_freq: u32,
+    force_bias_t: bool,
+    bias_t_on: Arc<AtomicBool>,
     tx: mpsc::SyncSender<Result<Vec<u8>>>,
     stop: Arc<AtomicBool>,
     dropped: Arc<AtomicU64>,
@@ -1083,6 +1119,11 @@ fn streaming_thread(
                         Ok(())
                     })() {
                         warn!("runtime auto gain failed: {}", e);
+                    }
+                }
+                StreamControl::SetBiasT(enable) => {
+                    if let Err(e) = set_bias_t(&dev, enable, force_bias_t, &bias_t_on) {
+                        warn!("runtime bias-T change failed: {}", e);
                     }
                 }
             }

@@ -130,6 +130,7 @@ pub struct AsyncReadControlHandle {
 enum AsyncReadControl {
     Tune(u32),
     SetGain(AirspyGainStages),
+    SetRfBias(bool),
 }
 
 impl AsyncReadHandle {
@@ -207,6 +208,14 @@ impl AsyncReadControlHandle {
     pub fn set_gain(&self, stages: AirspyGainStages) -> Result<()> {
         self.ctrl_tx
             .send(AsyncReadControl::SetGain(stages))
+            .map_err(|_| Error::StreamingError("async control channel closed".to_string()))
+    }
+
+    /// Turn the RF bias (Bias-T) on or off while streaming; see
+    /// [`Airspy::set_rf_bias`].
+    pub fn set_rf_bias(&self, enabled: bool) -> Result<()> {
+        self.ctrl_tx
+            .send(AsyncReadControl::SetRfBias(enabled))
             .map_err(|_| Error::StreamingError("async control channel closed".to_string()))
     }
 }
@@ -977,7 +986,7 @@ impl Airspy {
     /// Architecture:
     /// ```text
     ///   streaming thread (nusb endpoint queue)  ──sync_channel──▶  consumer
-    ///     └── control commands via mpsc channel   (tune / set_gain)
+    ///     └── control commands via mpsc channel   (tune / set_gain / set_rf_bias)
     /// ```
     ///
     /// Returns an `AsyncReadHandle` for receiving data and sending control commands.
@@ -1171,6 +1180,11 @@ fn streaming_thread(
                 AsyncReadControl::SetGain(stages) => {
                     if let Err(e) = apply_gain_stages(&dev, stages) {
                         tracing::warn!("Airspy set gain failed: {}", e);
+                    }
+                }
+                AsyncReadControl::SetRfBias(enabled) => {
+                    if let Err(e) = dev.set_rf_bias(enabled) {
+                        tracing::warn!("Airspy set RF bias failed: {}", e);
                     }
                 }
             }

@@ -15,6 +15,7 @@
 - voracious: `--audio` plays the ident of an ILS from a WAV file (`WavIlsLocalizerSource::set_audio_output`).
 - voracious: ILS localizers in the receiver, along with VORs (`VorReceiver::start_with_localizers`, `add_localizer`, `ReceiverEvent::Localizer`; `MultiVorSource::add_localizer`, `take_frames`), and in `voracious-ffi` from I/Q, SDRs and WAV files, with the playback of their ident (`IlsObservation`, `ReceiverListener::on_localizer`, `start_localizer`). Applications must implement `on_localizer`.
 - voracious: DME (`--dme 98Y` or `--dme 115.15M`, `--dme-side`; `DmeSource`, `DmeProcessor`, `DmeChannel`): reception quality, pairs per second and Morse ident of a station, with its sound (`--audio`), or pulses of the aircraft that interrogate it. X and Y channels.
+- The bias tee of an RTL-SDR or an Airspy can be turned on or off while receiving: `IqAsyncSource::set_bias_tee`, `VorReceiver::set_bias_tee`, and `set_bias_tee` in `desperado-ffi` and `voracious-ffi`. `RtlSdrMessage` and `AirspyMessage` have a new variant, `BiasTee`.
 - rs-spy: `Airspy::rf_bias` reads whether the RF bias (bias tee) is on.
 
 ### Changed
@@ -27,7 +28,7 @@
 
 - Airspy samples were at half scale, a full-scale signal at 0.5 instead of 1: clipping was hardly ever detected. Their levels rise by 6 dB, the SNR is unchanged. The tuner of an Airspy may still saturate before its ADC, around 0.75, which the clipping ratio shows little of. A clipped signal may exceed 1: saturate when converting to integers.
 - `airspy://` URIs: `bias_tee` and `serial` were ignored: an LNA powered through the coaxial cable stayed off, and the first Airspy was opened.
-- rs-spy: the RF bias (bias tee) of an Airspy stayed on after the program ended. It is turned off when the device is closed.
+- rs-spy, rs-rtl: the bias tee stayed on after the program ended. It is turned off when the device is closed.
 - `hackrf://` URIs: `lna_gain` and `vga_gain` (or `lna`, `vga`) were ignored, leaving the default gains.
 - voracious: `airspy://` URIs only took `gain` into account, not the gains of the stages.
 - dabradio: messages go to the standard error, no longer among the JSON of `--json` on the standard output.

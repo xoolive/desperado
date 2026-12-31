@@ -109,17 +109,20 @@ impl RtlSdrConfig {
 /// Control message for dynamic RTL-SDR parameter adjustment.
 ///
 /// Sent to the async reader to adjust device parameters in real-time.
-/// Only `Frequency` is supported during streaming; others are logged and ignored.
+/// `SampleRate` and `FreqCorrection` are not supported during streaming: they are
+/// logged and ignored.
 #[derive(Debug, Clone)]
 pub enum RtlSdrMessage {
     /// Retune to center frequency (Hz)
     Frequency(u32),
     /// Change sample rate (Hz) — not supported during streaming
     SampleRate(u32),
-    /// Change tuner gain — not supported during streaming
+    /// Change tuner gain
     Gain(Gain),
     /// Change frequency correction (PPM) — not supported during streaming
     FreqCorrection(i32),
+    /// Turn the bias tee on or off
+    BiasTee(bool),
 }
 
 /// Device information for RTL-SDR devices
@@ -507,6 +510,10 @@ impl AsyncRtlSdrReader {
                     }
                 }
             },
+            RtlSdrMessage::BiasTee(on) => self
+                .control
+                .set_bias_t(on)
+                .map_err(|e| error::Error::device(format!("RTL-SDR set bias tee failed: {e}"))),
             RtlSdrMessage::SampleRate(_rate) => {
                 tracing::warn!(
                     "RTL-SDR live sample rate change not supported during streaming; ignoring"

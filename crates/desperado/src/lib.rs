@@ -1376,6 +1376,26 @@ impl IqAsyncSource {
         }
     }
 
+    /// Turn the bias tee (DC power on the antenna connector) on or off while
+    /// receiving, on an RTL-SDR or an Airspy.
+    ///
+    /// It is turned off when the source is closed.
+    pub fn set_bias_tee(&self, _on: bool) -> error::Result<()> {
+        match self {
+            #[cfg(feature = "rtlsdr")]
+            IqAsyncSource::RtlSdr(source) => {
+                source.adjust(crate::rtlsdr::RtlSdrMessage::BiasTee(_on))
+            }
+            #[cfg(feature = "airspy")]
+            IqAsyncSource::Airspy(source) => {
+                source.adjust(crate::airspy::AirspyMessage::BiasTee(_on))
+            }
+            _ => Err(error::Error::other(
+                "The bias tee can only be changed while receiving from an RTL-SDR or an Airspy",
+            )),
+        }
+    }
+
     /// Create a new file-based asynchronous I/Q source.
     ///
     /// Files ending in `.zst` are decompressed incrementally while reading;

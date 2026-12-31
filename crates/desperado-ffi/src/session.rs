@@ -40,6 +40,7 @@ enum Command {
     Spectrum(Option<(usize, f64)>),
     RecordIq(Option<String>, Sender<Result<Option<String>, String>>),
     Gain(Gain, Sender<Result<(), String>>),
+    BiasTee(bool, Sender<Result<(), String>>),
     Tune(f64, Sender<Result<(), String>>),
     SampleRate(u32, Sender<Result<(), String>>),
     Stop,
@@ -182,6 +183,12 @@ impl RadioSession {
     /// Devices only, without interrupting the samples.
     pub fn set_gain(&self, gain: GainSetting) -> Result<(), RadioError> {
         self.ask(|r| Command::Gain(gain.into(), r))
+    }
+
+    /// RTL-SDR and Airspy only: power on the antenna connector, for an LNA,
+    /// without interrupting the samples. Off when the session stops.
+    pub fn set_bias_tee(&self, on: bool) -> Result<(), RadioError> {
+        self.ask(|r| Command::BiasTee(on, r))
     }
 
     /// Devices only.
@@ -641,6 +648,17 @@ impl Worker {
                 };
                 if result.is_ok() {
                     self.gain = Some(gain);
+                }
+                let _ = reply.send(result);
+            }
+            Command::BiasTee(on, reply) => {
+                let result = match &self.feed {
+                    Feed::Live { source, .. } => source.set_bias_tee(on).map_err(|e| e.to_string()),
+                    Feed::Recording { .. } => Err("only for devices".into()),
+                };
+                if result.is_ok() {
+                    // Kept when the device is reopened
+                    self.settings.input = desperado::sdr::with_bias_tee(&self.settings.input, on);
                 }
                 let _ = reply.send(result);
             }

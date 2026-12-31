@@ -591,6 +591,8 @@ pub enum AirspyMessage {
     Frequency(u32),
     /// Change gain configuration
     Gain(Gain),
+    /// Turn the bias tee on or off
+    BiasTee(bool),
 }
 
 /// Convert a `Gain` to raw `AirspyGainStages` for the control channel.
@@ -871,6 +873,10 @@ impl AsyncAirspySdrReader {
                     error::Error::device(format!("Airspy async set_gain failed: {}", e))
                 })
             }
+            AirspyMessage::BiasTee(on) => self
+                .ctrl
+                .set_rf_bias(on)
+                .map_err(|e| error::Error::device(format!("Airspy async bias tee failed: {e}"))),
         }
     }
 }
