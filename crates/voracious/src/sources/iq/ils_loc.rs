@@ -8,8 +8,8 @@
 //! ```text
 //! cf32 IQ file / device
 //!   → freq-shift (carrier offset)
-//!   → AM envelope
-//!   → decimate 200× → 9 kHz audio rate
+//!   → channel filter → carrier search (±8 kHz) → ±1.5 kHz filter
+//!   → synchronous AM detection → 9 kHz audio rate
 //!   ├─ BPF 80–100 Hz  → Hilbert envelope → env_90  ┐
 //!   └─ BPF 140–160 Hz → Hilbert envelope → env_150 ┘→ DDM per window
 //!   └─ BPF 900–1100 Hz → envelope → Morse ident (every 15 s)
@@ -38,6 +38,7 @@ enum TimestampBase {
 }
 
 /// Iterator that reads raw I/Q data and emits decoded [`IlsFrame`] measurements.
+/// See [an example](crate#ils-the-deviation-from-the-axis).
 pub struct IlsLocalizerSource {
     source: IqInput,
     processor: IlsProcessor,

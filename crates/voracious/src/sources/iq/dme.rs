@@ -14,7 +14,8 @@ use crate::timestamp_helpers::{resolve_file_start_unix, unix_now_seconds};
 
 const DEFAULT_CHUNK_SAMPLES: usize = 262_144;
 
-/// Iterator over the windows of one side of a DME channel.
+/// Iterator over the windows of one side of a DME channel. See the examples
+/// for [a station](crate#dme-the-station) and [aircraft](crate#dme-the-aircraft).
 pub struct DmeSource {
     source: IqInput,
     processor: DmeProcessor,

@@ -1,13 +1,15 @@
 # voracious-ffi
 
-Swift bindings (UniFFI 0.33) for voracious' receiver: several VORs from one
-SDR or recording, decoded on a thread of their own and controlled while
+Swift bindings (UniFFI 0.33) for voracious' receiver: several VORs and
+ILS localizers from one SDR or recording, decoded on a thread of their own and controlled while
 running.
 
-- `Receiver.start(settings, vors, listener)`, then `addVor`, `removeVor`,
-  `setGain`, `tune`, `setSampleRate`, `stop`; events through a
-  `ReceiverListener` (radials with their JSON line, files completed,
+- `Receiver.start(settings, vors, listener, localizers)`, then `addVor`,
+  `removeVor`, `addLocalizer`, `removeLocalizer`, `setGain`, `tune`, `setSampleRate`, `stop`; events through a
+  `ReceiverListener` (radials and localizer frames with their JSON line, files completed,
   retuning, sample rate, errors, stop).
+- `WavDecoding.start`, `.startLocalizer`: demodulated audio.
+- `AudioPlayback.start`, `.startLocalizer`: the Morse ident.
 - `captureSettings(path)`: sample rate, centre, format of a recording.
 - `covers`, `planCenter`: which VORs one device captures, and where to tune.
 
