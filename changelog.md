@@ -2,42 +2,45 @@
 
 ## [Unreleased]
 
+## [0.7.0] - 2026-12-31
+
 ### Added
 
-- fmradio: the digital services next to an FM station, China Digital Radio (CDR, GY/T 268) and HD Radio (NRSC-5-D, FM hybrid), whichever is found. With `--tui`, they are shown with what they play, and `D` chooses one. `--digital PREFIX` writes the sound of each to a file, and `--digital-play SERVICE` plays one. `DigitalCompanion` adds this to an FM receiver.
-- fmradio: `cdr::CdrReceiver` and `cdr::DraDecoder` (DRA and DRA+, mono core): transmission mode 1, spectrum mode 9, QPSK and LDPC 3/4 only.
-- fmradio: `hd::HdReceiver` and `hd::HdSound`: HD1 to HD4 of modes MP1, MP2, MP3 and MP11, titles and station information.
-- desperado-ffi: these services, with `on_digital` (a new method listeners must implement) and `set_digital_service`.
-- fmradio, dabradio: `--tui` shows a waterfall of the captured band, an image in Ghostty and Kitty, coloured half blocks in other terminals. A click in it changes the station or the DAB channel; a click also chooses a service in dabradio, a digital service in fmradio.
-- dabradio: `-c` for `--channel`. `desperado::waterfall` (feature `tui`) draws it in any ratatui dashboard.
-- voracious: channel level and noise floor of each VOR, in dBFS (`level_dbfs`, `noise_floor_dbfs`; also in `voracious-ffi`).
-- voracious: reception quality of ILS localizers (`signal_quality`: SNR of the 90 and 150 Hz tones, sum of the modulation depths, spread of the DDM, clipping, level) and a `valid` indicator.
-- voracious: `--audio` plays the ident of an ILS from a WAV file (`WavIlsLocalizerSource::set_audio_output`).
-- voracious: ILS localizers in the receiver, along with VORs (`VorReceiver::start_with_localizers`, `add_localizer`, `ReceiverEvent::Localizer`; `MultiVorSource::add_localizer`, `take_frames`), and in `voracious-ffi` from I/Q, SDRs and WAV files, with the playback of their ident (`IlsObservation`, `ReceiverListener::on_localizer`, `start_localizer`). Applications must implement `on_localizer`.
-- voracious: DME (`--dme 98Y` or `--dme 115.15M`, `--dme-side`; `DmeSource`, `DmeProcessor`, `DmeChannel`): reception quality, pairs per second and Morse ident of a station, with its sound (`--audio`), or pulses of the aircraft that interrogate it. X and Y channels.
-- The bias tee of an RTL-SDR or an Airspy can be turned on or off while receiving: `IqAsyncSource::set_bias_tee`, `VorReceiver::set_bias_tee`, and `set_bias_tee` in `desperado-ffi` and `voracious-ffi`. `RtlSdrMessage` and `AirspyMessage` have a new variant, `BiasTee`.
-- rs-spy: `Airspy::rf_bias` reads whether the RF bias (bias tee) is on.
+- fmradio: the digital services next to an FM station, China Digital Radio (CDR, GY/T 268) and HD Radio (NRSC-5-D, FM hybrid), whichever is found. With `--tui`, they are shown with what they play, and `D` chooses one. `--digital PREFIX` writes the sound of each to a file, and `--digital-play SERVICE` plays one. `DigitalCompanion` adds this to an FM receiver. ([#81], [#83])
+- fmradio: `cdr::CdrReceiver` and `cdr::DraDecoder` (DRA and DRA+, mono core): transmission mode 1, spectrum mode 9, QPSK and LDPC 3/4 only. ([#81])
+- fmradio: `hd::HdReceiver` and `hd::HdSound`: HD1 to HD4 of modes MP1, MP2, MP3 and MP11, titles and station information. ([#83])
+- desperado-ffi: these services, with `on_digital` (a new method listeners must implement) and `set_digital_service`. ([#81], [#83])
+- fmradio, dabradio: `--tui` shows a waterfall of the captured band, an image in Ghostty and Kitty, coloured half blocks in other terminals. A click in it changes the station or the DAB channel; a click also chooses a service in dabradio, a digital service in fmradio. ([#84])
+- dabradio: `-c` for `--channel`. `desperado::waterfall` (feature `tui`) draws it in any ratatui dashboard. ([#84])
+- voracious: channel level and noise floor of each VOR, in dBFS (`level_dbfs`, `noise_floor_dbfs`; also in `voracious-ffi`). ([#82])
+- voracious: reception quality of ILS localizers (`signal_quality`: SNR of the 90 and 150 Hz tones, sum of the modulation depths, spread of the DDM, clipping, level) and a `valid` indicator. ([#82])
+- voracious: `--audio` plays the ident of an ILS from a WAV file (`WavIlsLocalizerSource::set_audio_output`). ([#82])
+- voracious: ILS localizers in the receiver, along with VORs (`VorReceiver::start_with_localizers`, `add_localizer`, `ReceiverEvent::Localizer`; `MultiVorSource::add_localizer`, `take_frames`), and in `voracious-ffi` from I/Q, SDRs and WAV files, with the playback of their ident (`IlsObservation`, `ReceiverListener::on_localizer`, `start_localizer`). Applications must implement `on_localizer`. ([#82])
+- voracious: DME (`--dme 98Y` or `--dme 115.15M`, `--dme-side`; `DmeSource`, `DmeProcessor`, `DmeChannel`): reception quality, pairs per second and Morse ident of a station, with its sound (`--audio`), or pulses of the aircraft that interrogate it. X and Y channels. ([#82])
+- The bias tee of an RTL-SDR or an Airspy can be turned on or off while receiving: `IqAsyncSource::set_bias_tee`, `VorReceiver::set_bias_tee`, and `set_bias_tee` in `desperado-ffi` and `voracious-ffi`. `RtlSdrMessage` and `AirspyMessage` have a new variant, `BiasTee`. ([#86])
+- rs-spy: `Airspy::rf_bias` reads whether the RF bias (bias tee) is on. ([#86])
 
 ### Changed
 
-- **Breaking:** an unknown option in a device URI, one without a value (`?bias_tee`), or a switch that is neither true nor false, is now an error. They were ignored without a word, so that `gian=12` left the gain automatic. `on`, `off`, `yes` and `no` are accepted for switches.
-- voracious: Morse playback (`--audio`, `audio::MorseMonitor`) follows the ident's tone with a 36 Hz wide filter instead of 80 Hz, and only lets through what stands out of the noise measured beside it for as long as a dot: silence between the idents.
-- voracious: `SignalQualityMetrics` and `IlsFrame` have new fields; `IlsSide` has a new variant, `Unknown`; `IlsLocalizerDemodulator::precompute_morse_envelope` becomes the function `ils_loc::ident_envelope`, and the constants of the former ILS channel filter are removed.
+- **Breaking:** applications using the Swift bindings must implement `on_digital` (desperado-ffi) and `on_localizer` (voracious-ffi). ([#81], [#82])
+- **Breaking:** an unknown option in a device URI, one without a value (`?bias_tee`), or a switch that is neither true nor false, is now an error. They were ignored without a word, so that `gian=12` left the gain automatic. `on`, `off`, `yes` and `no` are accepted for switches. ([#86])
+- voracious: Morse playback (`--audio`, `audio::MorseMonitor`) follows the ident's tone with a 36 Hz wide filter instead of 80 Hz, and only lets through what stands out of the noise measured beside it for as long as a dot: silence between the idents. ([#82])
+- voracious: `SignalQualityMetrics` and `IlsFrame` have new fields; `IlsSide` has a new variant, `Unknown`; `IlsLocalizerDemodulator::precompute_morse_envelope` becomes the function `ils_loc::ident_envelope`, and the constants of the former ILS channel filter are removed. ([#82])
 
 ### Fixed
 
-- Airspy samples were at half scale, a full-scale signal at 0.5 instead of 1: clipping was hardly ever detected. Their levels rise by 6 dB, the SNR is unchanged. The tuner of an Airspy may still saturate before its ADC, around 0.75, which the clipping ratio shows little of. A clipped signal may exceed 1: saturate when converting to integers.
-- `airspy://` URIs: `bias_tee` and `serial` were ignored: an LNA powered through the coaxial cable stayed off, and the first Airspy was opened.
-- rs-spy, rs-rtl: the bias tee stayed on after the program ended. It is turned off when the device is closed.
-- `hackrf://` URIs: `lna_gain` and `vga_gain` (or `lna`, `vga`) were ignored, leaving the default gains.
-- voracious: `airspy://` URIs only took `gain` into account, not the gains of the stages.
-- dabradio: messages go to the standard error, no longer among the JSON of `--json` on the standard output.
-- voracious: `ddm` of ILS frames follows ICAO's definition, the difference of the modulation depths. It was divided by their sum: values were about 2.5 times too large for a nominal localizer, more for a weak modulation. `side` and `ddm_std` follow. For demodulated audio (WAV), which has no carrier, it is estimated from the nominal sum of the depths and flagged by the new `ddm_estimated` (`voracious::decoders::estimate_ddm`); the modulation depths, meaningless until now, too.
-- voracious: an ILS localizer that is not received is no longer reported as `OnCourse`, `Left` or `Right`, but `Unknown`.
-- voracious: the 90 and 150 Hz tones of an ILS received as I/Q are now separated. The former filter let the whole audio through: modulation depths were some 20 times too low, and the DDM could have the wrong sign. WAV files were not affected.
-- voracious: ILS localizers received as I/Q are decoded much further down in the noise, and up to 8 kHz off their nominal frequency. The channel filter was too short to filter anything at 1.8 MS/s; it is now followed by a search of the carrier, a ±1.5 kHz filter and synchronous detection (I/Q is demodulated by blocks of 0.09 s).
-- voracious: time of an ILS WAV named after its date and time without dashes (it was that of the decoding), and strong idents, which the removal of a residual carrier could erase. WAV files of an ILS must be at 48 kHz: others gave a wrong DDM.
-- voracious: ident of ILS localizers. In WAV files, the filter meant for 1020 Hz was centred on 166 Hz, because of rounded coefficients, and idents were read from the 150 Hz tone. Idents of 2 to 4 letters are now read whole, between two silences (`morse::decode_ils_ident`), when several thresholds agree; the decoder made for VORs rejected those ending with a short letter, such as `NSA` or `TBN`.
+- Airspy samples were at half scale, a full-scale signal at 0.5 instead of 1: clipping was hardly ever detected. Their levels rise by 6 dB, the SNR is unchanged. The tuner of an Airspy may still saturate before its ADC, around 0.75, which the clipping ratio shows little of. A clipped signal may exceed 1: saturate when converting to integers. ([#86])
+- `airspy://` URIs: `bias_tee` and `serial` were ignored: an LNA powered through the coaxial cable stayed off, and the first Airspy was opened. ([#86])
+- rs-spy, rs-rtl: the bias tee stayed on after the program ended. It is turned off when the device is closed. ([#86])
+- `hackrf://` URIs: `lna_gain` and `vga_gain` (or `lna`, `vga`) were ignored, leaving the default gains. ([#86])
+- voracious: `airspy://` URIs only took `gain` into account, not the gains of the stages. ([#86])
+- dabradio: messages go to the standard error, no longer among the JSON of `--json` on the standard output. ([#82])
+- voracious: `ddm` of ILS frames follows ICAO's definition, the difference of the modulation depths. It was divided by their sum: values were about 2.5 times too large for a nominal localizer, more for a weak modulation. `side` and `ddm_std` follow. For demodulated audio (WAV), which has no carrier, it is estimated from the nominal sum of the depths and flagged by the new `ddm_estimated` (`voracious::decoders::estimate_ddm`); the modulation depths, meaningless until now, too. ([#82])
+- voracious: an ILS localizer that is not received is no longer reported as `OnCourse`, `Left` or `Right`, but `Unknown`. ([#82])
+- voracious: the 90 and 150 Hz tones of an ILS received as I/Q are now separated. The former filter let the whole audio through: modulation depths were some 20 times too low, and the DDM could have the wrong sign. WAV files were not affected. ([#82])
+- voracious: ILS localizers received as I/Q are decoded much further down in the noise, and up to 8 kHz off their nominal frequency. The channel filter was too short to filter anything at 1.8 MS/s; it is now followed by a search of the carrier, a ±1.5 kHz filter and synchronous detection (I/Q is demodulated by blocks of 0.09 s). ([#82])
+- voracious: time of an ILS WAV named after its date and time without dashes (it was that of the decoding), and strong idents, which the removal of a residual carrier could erase. WAV files of an ILS must be at 48 kHz: others gave a wrong DDM. ([#82])
+- voracious: ident of ILS localizers. In WAV files, the filter meant for 1020 Hz was centred on 166 Hz, because of rounded coefficients, and idents were read from the 150 Hz tone. Idents of 2 to 4 letters are now read whole, between two silences (`morse::decode_ils_ident`), when several thresholds agree; the decoder made for VORs rejected those ending with a short letter, such as `NSA` or `TBN`. ([#82])
 
 ## [0.6.0] - 2026-12-05
 
@@ -99,6 +102,7 @@
 
 This patch release does not include HD Radio, FM WAV export, or the upcoming radio-library refactor.
 
+[0.7.0]: https://github.com/xoolive/desperado/compare/v0.6.0...v0.7.0
 [0.6.0]: https://github.com/xoolive/desperado/compare/v0.5.2...v0.6.0
 [0.5.2]: https://github.com/xoolive/desperado/compare/v0.5.1...v0.5.2
 [0.5.1]: https://github.com/xoolive/desperado/compare/v0.5.0...v0.5.1
@@ -111,3 +115,8 @@ This patch release does not include HD Radio, FM WAV export, or the upcoming rad
 [#77]: https://github.com/xoolive/desperado/pull/77
 [#78]: https://github.com/xoolive/desperado/pull/78
 [#79]: https://github.com/xoolive/desperado/pull/79
+[#81]: https://github.com/xoolive/desperado/pull/81
+[#82]: https://github.com/xoolive/desperado/pull/82
+[#83]: https://github.com/xoolive/desperado/pull/83
+[#84]: https://github.com/xoolive/desperado/pull/84
+[#86]: https://github.com/xoolive/desperado/pull/86
