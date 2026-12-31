@@ -438,22 +438,26 @@ fn spawn_inline_tui(
                     );
                     f.render_widget(p, stats_area);
 
-                    let mut controls = vec!["(Esc/Q) quit"];
+                    let dim = Style::default().add_modifier(Modifier::DIM);
+                    let mut controls = vec![Span::styled("(Esc/Q) quit", dim)];
                     if can_hard_retune {
-                        controls.extend(["(←/→) 100kHz", "(↑/↓) 1MHz"]);
+                        controls.push(Span::styled("(←/→) 100kHz | (↑/↓) 1MHz", dim));
                     }
-                    controls.push("(S) stereo");
-                    if s.digital.is_some() {
-                        controls.push("(D) digital");
+                    controls.push(Span::styled("(S) stereo", dim));
+                    if let Some(digital) = &s.digital {
+                        controls.push(Span::styled(
+                            format!("(D) {}", digital.system.name()),
+                            Style::default()
+                                .fg(DIGITAL_COLOR)
+                                .add_modifier(Modifier::BOLD),
+                        ));
                     }
                     if can_hard_retune {
-                        controls.push("(+/-) gain");
+                        controls.push(Span::styled("(+/-) gain", dim));
                     }
-                    let footer_widget = Paragraph::new(Line::from(Span::styled(
-                        controls.join(" | "),
-                        Style::default().add_modifier(Modifier::DIM),
-                    )))
-                    .centered();
+                    let rule = Span::styled(" | ", dim);
+                    let keys = controls.into_iter().flat_map(|key| [rule.clone(), key]);
+                    let footer_widget = Paragraph::new(Line::from_iter(keys.skip(1))).centered();
                     f.render_widget(footer_widget, footer);
                 });
             }
@@ -554,28 +558,40 @@ fn spawn_inline_tui(
     })
 }
 
-/// The digital services next to the station, the one chosen reversed, and why
-/// it is not heard; then what it plays, when broadcast.
+/// Of the digital services and of their key.
+const DIGITAL_COLOR: Color = Color::Cyan;
+
+/// The digital services next to the station, the one chosen reversed, the key
+/// that changes it, and why it is not heard; then what it plays, when
+/// broadcast. In a colour of their own.
 fn digital_lines(digital: &DigitalReception, chosen: Option<u16>) -> Vec<Line<'static>> {
-    let mut spans = vec![Span::raw(format!(" {}: ", digital.system.name()))];
+    let color = Style::default().fg(DIGITAL_COLOR);
+    let bold = color.add_modifier(Modifier::BOLD);
+    let mut spans = vec![
+        Span::styled(format!(" {} ", digital.system.name()), bold),
+        Span::styled("(D) ", color),
+    ];
     let ids = digital.services.iter().map(|service| service.id);
     for service in std::iter::once(None).chain(ids.map(Some)) {
         let name = service.map_or_else(|| "FM".to_string(), |id| digital.system.service_name(id));
         let style = if service == chosen {
-            Style::default().add_modifier(Modifier::REVERSED)
+            bold.add_modifier(Modifier::REVERSED)
         } else {
-            Style::default()
+            color
         };
         spans.push(Span::styled(format!(" {name} "), style));
     }
-    spans.push(Span::raw(format!("  MER {:.1} dB", digital.mer_db)));
+    spans.push(Span::styled(
+        format!("  MER {:.1} dB", digital.mer_db),
+        color,
+    ));
     if digital.is_too_weak() {
         spans.push(Span::styled(
             "  too weak to be heard",
             Style::default().fg(Color::Yellow),
         ));
     } else if chosen != digital.playing {
-        spans.push(Span::raw("  waiting…"));
+        spans.push(Span::styled("  waiting…", color));
     }
     let mut lines = vec![Line::from(spans)];
     let service = digital.services.iter().find(|s| Some(s.id) == chosen);
@@ -586,7 +602,7 @@ fn digital_lines(digital: &DigitalReception, chosen: Option<u16>) -> Vec<Line<'s
         .map(String::as_str)
         .collect();
     if !texts.is_empty() {
-        lines.push(Line::from(format!(" {}", texts.join(" – "))));
+        lines.push(Line::styled(format!(" {}", texts.join(" – ")), color));
     }
     lines
 }
@@ -1316,7 +1332,7 @@ mod tests {
         assert_eq!(lines.len(), 1);
         assert_eq!(
             text(&lines[0]),
-            " CDR:  FM  701  703   MER 14.0 dB  waiting…"
+            " CDR (D)  FM  701  703   MER 14.0 dB  waiting…"
         );
 
         digital.system = DigitalSystem::Hd;
@@ -1325,7 +1341,7 @@ mod tests {
         digital.services[1].title = Some("Free Your Mind".into());
         digital.playing = Some(2);
         let lines = digital_lines(&digital, Some(2));
-        assert_eq!(text(&lines[0]), " HD Radio:  FM  HD1  HD2   MER 14.0 dB");
+        assert_eq!(text(&lines[0]), " HD Radio (D)  FM  HD1  HD2   MER 14.0 dB");
         assert_eq!(text(&lines[1]), " PRIDE Radio – Free Your Mind");
     }
 
