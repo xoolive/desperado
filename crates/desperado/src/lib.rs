@@ -1710,6 +1710,7 @@ mod tests {
 
     #[cfg(feature = "airspy")]
     #[test]
+    #[allow(unreachable_patterns)] // with this device alone
     fn airspy_uri_options() {
         let airspy = |options: &str| {
             let uri = format!("airspy://1?freq=1090M&rate=6M{options}");
@@ -1733,6 +1734,7 @@ mod tests {
 
     #[cfg(feature = "hackrf")]
     #[test]
+    #[allow(unreachable_patterns)] // with this device alone
     fn hackrf_uri_stage_gains() {
         let gain = |options: &str| {
             let uri = format!("hackrf://?freq=1032M&rate=16M&{options}");
