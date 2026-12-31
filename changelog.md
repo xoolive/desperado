@@ -23,6 +23,7 @@
 
 ### Fixed
 
+- dabradio: messages go to the standard error, no longer among the JSON of `--json` on the standard output.
 - voracious: `ddm` of ILS frames follows ICAO's definition, the difference of the modulation depths. It was divided by their sum: values were about 2.5 times too large for a nominal localizer, more for a weak modulation. `side` and `ddm_std` follow. For demodulated audio (WAV), which has no carrier, it is estimated from the nominal sum of the depths and flagged by the new `ddm_estimated` (`voracious::decoders::estimate_ddm`); the modulation depths, meaningless until now, too.
 - voracious: an ILS localizer that is not received is no longer reported as `OnCourse`, `Left` or `Right`, but `Unknown`.
 - voracious: the 90 and 150 Hz tones of an ILS received as I/Q are now separated. The former filter let the whole audio through: modulation depths were some 20 times too low, and the DDM could have the wrong sign. WAV files were not affected.

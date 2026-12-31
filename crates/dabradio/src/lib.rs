@@ -26,7 +26,7 @@
 //!
 //! ```bash
 //! dabradio rtlsdr:// -c 12A --list
-//! dabradio rtlsdr_20260313_222721_223936000_2048000_cu8.iq -c 12A --list --json
+//! dabradio rtlsdr_20260313_222721_223936000_2048000_cu8.iq -c 12A --list --json | jq .services
 //! ```
 //!
 //! The library takes chunks of I/Q from any source. The names of the services
