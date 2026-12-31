@@ -258,6 +258,14 @@ impl TuiState {
         };
     }
 
+    /// The service at a row of the list; below the last one, nothing.
+    fn click_service(&mut self, row: usize) {
+        if let Some((label, _)) = self.services.get(row).cloned() {
+            self.selected_service_idx = row;
+            self.request_service(label);
+        }
+    }
+
     fn request_service(&mut self, label: String) {
         // Enter on the active station is a no-op, not an audio interruption.
         if label.trim().eq_ignore_ascii_case(self.service.trim()) {
@@ -331,6 +339,8 @@ fn spawn_dab_tui(
             let _ = execute!(std::io::stdout(), EnableMouseCapture);
         }
         let mut view = WaterfallView::new(&std::io::stdout());
+        // The rows of the services on the screen, for clicks.
+        let mut services_area = Rect::default();
 
         while running.load(Ordering::Relaxed) {
             // Auto-clear feedback (also the main loop's) after a few seconds
@@ -480,6 +490,7 @@ fn spawn_dab_tui(
                     let services_panel = Paragraph::new(services_lines)
                         .block(Block::default().title(svc_title).borders(Borders::ALL));
                     f.render_widget(services_panel, left);
+                    services_area = Block::default().borders(Borders::ALL).inner(left);
 
                     // ── Info + MOT panel ──
                     let right_inner = right.width.saturating_sub(4) as usize;
@@ -561,7 +572,11 @@ fn spawn_dab_tui(
                     Ok(Event::Mouse(mouse))
                         if mouse.kind == MouseEventKind::Down(MouseButton::Left) =>
                     {
-                        if let Some(hz) = view.frequency_at(mouse.column, mouse.row)
+                        if services_area.contains((mouse.column, mouse.row).into()) {
+                            if let Ok(mut s) = state.lock() {
+                                s.click_service(usize::from(mouse.row - services_area.y));
+                            }
+                        } else if let Some(hz) = view.frequency_at(mouse.column, mouse.row)
                             && let Ok(mut s) = state.lock()
                         {
                             let (name, hz, _) = constants::nearest_channel(hz as u32);
@@ -714,7 +729,7 @@ struct Cli {
     source: Option<String>,
 
     /// DAB channel (e.g. "12A", "12C")
-    #[arg(long)]
+    #[arg(short = 'c', long)]
     channel: Option<String>,
 
     /// Center frequency in Hz (alternative to --channel)
@@ -2190,6 +2205,19 @@ fn capture_file_metadata(path: &str) -> Option<FileMeta> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_click_chooses_the_service_of_its_row() {
+        let mut state = TuiState {
+            services: vec![("FIP".into(), Some(88)), ("NOVA".into(), Some(88))],
+            ..Default::default()
+        };
+        state.click_service(2);
+        assert_eq!(state.service_switch_request, None);
+        state.click_service(1);
+        assert_eq!(state.selected_service_idx, 1);
+        assert_eq!(state.service_switch_request.as_deref(), Some("NOVA"));
+    }
 
     #[test]
     fn another_channel_forgets_the_ensemble_and_keeps_the_gain() {
