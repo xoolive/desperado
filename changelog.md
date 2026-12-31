@@ -24,7 +24,7 @@
 
 ### Fixed
 
-- Airspy samples were at half scale, a full-scale signal at 0.5 instead of 1: clipping was hardly ever detected. Their levels rise by 6 dB, the SNR is unchanged. A clipped signal may exceed 1: saturate when converting to integers.
+- Airspy samples were at half scale, a full-scale signal at 0.5 instead of 1: clipping was hardly ever detected. Their levels rise by 6 dB, the SNR is unchanged. The tuner of an Airspy may still saturate before its ADC, around 0.75, which the clipping ratio shows little of. A clipped signal may exceed 1: saturate when converting to integers.
 - `airspy://` URIs: `bias_tee` and `serial` were ignored: an LNA powered through the coaxial cable stayed off, and the first Airspy was opened.
 - `hackrf://` URIs: `lna_gain` and `vga_gain` (or `lna`, `vga`) were ignored, leaving the default gains.
 - voracious: `airspy://` URIs only took `gain` into account, not the gains of the stages.

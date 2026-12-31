@@ -24,6 +24,9 @@
 //! take the I channel of a clipped signal above it: conversions to integers must
 //! saturate.
 //!
+//! With strong signals and a high gain, the tuner saturates before the ADC: samples
+//! were then seen to stop at about 0.75, below the threshold of the clipping ratio.
+//!
 //! # Example
 //!
 //! ```no_run
