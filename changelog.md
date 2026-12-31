@@ -13,6 +13,7 @@
 - voracious: channel level and noise floor of each VOR, in dBFS (`level_dbfs`, `noise_floor_dbfs`; also in `voracious-ffi`).
 - voracious: reception quality of ILS localizers (`signal_quality`: SNR of the 90 and 150 Hz tones, sum of the modulation depths, spread of the DDM, clipping, level) and a `valid` indicator.
 - voracious: `--audio` plays the ident of an ILS from a WAV file (`WavIlsLocalizerSource::set_audio_output`).
+- voracious: ILS localizers in the receiver, along with VORs (`VorReceiver::start_with_localizers`, `add_localizer`, `ReceiverEvent::Localizer`; `MultiVorSource::add_localizer`, `take_frames`), and in `voracious-ffi` from I/Q, SDRs and WAV files, with the playback of their ident (`IlsObservation`, `ReceiverListener::on_localizer`, `start_localizer`). Applications must implement `on_localizer`.
 
 ### Changed
 
@@ -25,6 +26,7 @@
 - voracious: an ILS localizer that is not received is no longer reported as `OnCourse`, `Left` or `Right`, but `Unknown`.
 - voracious: the 90 and 150 Hz tones of an ILS received as I/Q are now separated. The former filter let the whole audio through: modulation depths were some 20 times too low, and the DDM could have the wrong sign. WAV files were not affected.
 - voracious: ILS localizers received as I/Q are decoded much further down in the noise, and up to 8 kHz off their nominal frequency. The channel filter was too short to filter anything at 1.8 MS/s; it is now followed by a search of the carrier, a ±1.5 kHz filter and synchronous detection (I/Q is demodulated by blocks of 0.09 s).
+- voracious: time of an ILS WAV named after its date and time without dashes (it was that of the decoding), and strong idents, which the removal of a residual carrier could erase. WAV files of an ILS must be at 48 kHz: others gave a wrong DDM.
 - voracious: ident of ILS localizers. In WAV files, the filter meant for 1020 Hz was centred on 166 Hz, because of rounded coefficients, and idents were read from the 150 Hz tone. Idents of 2 to 4 letters are now read whole, between two silences (`morse::decode_ils_ident`), when several thresholds agree; the decoder made for VORs rejected those ending with a short letter, such as `NSA` or `TBN`.
 
 ## [0.6.0] - 2026-12-05

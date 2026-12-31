@@ -1,6 +1,6 @@
-//! Several VORs decoded from one I/Q stream, independent of where the
-//! samples come from: one demodulator and one radial processor per VOR,
-//! each with the files it keeps.
+//! Several VORs and ILS localizers decoded from one I/Q stream, independent
+//! of where the samples come from: one demodulator and one processor each;
+//! VORs also have the files they keep.
 
 use std::io;
 use std::path::PathBuf;
@@ -9,7 +9,7 @@ use num_complex::Complex;
 
 use super::dump::{DumpOptions, Dumps};
 use crate::audio::AudioOutput;
-use crate::decoders::{VorDemodulator, VorProcessor, VorRadial, metrics};
+use crate::decoders::{IlsFrame, IlsProcessor, VorDemodulator, VorProcessor, VorRadial, metrics};
 
 /// Half the band a VOR channel keeps around its frequency (the baseband
 /// lowpass), Hz.
@@ -68,7 +68,14 @@ struct Channel {
     dumps: Option<Dumps>,
 }
 
-/// The VORs decoded from one stream.
+/// An ILS localizer decoded from the same stream.
+struct Localizer {
+    frequency_hz: f64,
+    window_seconds: f64,
+    processor: IlsProcessor,
+}
+
+/// The VORs and localizers decoded from one stream.
 pub struct VorChannels {
     sample_rate: u32,
     center_hz: f64,
@@ -76,6 +83,9 @@ pub struct VorChannels {
     morse_window_seconds: f64,
     debug_morse: bool,
     channels: Vec<Channel>,
+    localizers: Vec<Localizer>,
+    /// Frames completed, not taken yet.
+    frames: Vec<IlsFrame>,
     /// The channel whose audio is played, and where.
     audio: Option<(f64, AudioOutput)>,
     /// Files closed so far (removed channels, sample rate changes).
@@ -97,6 +107,8 @@ impl VorChannels {
             morse_window_seconds,
             debug_morse,
             channels: Vec::new(),
+            localizers: Vec::new(),
+            frames: Vec::new(),
             audio: None,
             closed: Vec::new(),
         }
@@ -113,6 +125,14 @@ impl VorChannels {
     /// The VORs decoded, MHz.
     pub fn frequencies_mhz(&self) -> Vec<f64> {
         self.channels.iter().map(|c| c.frequency_hz / 1e6).collect()
+    }
+
+    /// The localizers decoded, MHz.
+    pub fn localizers_mhz(&self) -> Vec<f64> {
+        self.localizers
+            .iter()
+            .map(|l| l.frequency_hz / 1e6)
+            .collect()
     }
 
     pub fn covers(&self, frequency_mhz: f64) -> bool {
@@ -145,11 +165,29 @@ impl VorChannels {
         }
     }
 
-    /// Starts decoding a VOR. Refused when outside the captured band or
-    /// already decoded.
-    pub fn add(&mut self, frequency_mhz: f64, dumps: DumpOptions) -> Result<(), String> {
+    fn localizer(&self, frequency_hz: f64) -> Option<usize> {
+        self.localizers
+            .iter()
+            .position(|l| (l.frequency_hz - frequency_hz).abs() < 1.0)
+    }
+
+    fn new_localizer(&self, frequency_hz: f64, window_seconds: f64) -> Localizer {
+        Localizer {
+            frequency_hz,
+            window_seconds,
+            processor: IlsProcessor::new(
+                self.sample_rate,
+                window_seconds,
+                self.morse_window_seconds,
+                self.debug_morse,
+            ),
+        }
+    }
+
+    /// Refused when outside the captured band or already decoded.
+    fn check(&self, frequency_mhz: f64) -> Result<(), String> {
         let frequency_hz = frequency_mhz * 1e6;
-        if self.channel(frequency_hz).is_some() {
+        if self.channel(frequency_hz).is_some() || self.localizer(frequency_hz).is_some() {
             return Err(format!("{frequency_mhz} MHz is already decoded"));
         }
         if !self.covers(frequency_mhz) {
@@ -159,9 +197,41 @@ impl VorChannels {
                 (USABLE * self.sample_rate as f64 - CHANNEL_HALF_WIDTH) / 1e3
             ));
         }
-        let channel = self.new_channel(frequency_hz, dumps);
+        Ok(())
+    }
+
+    /// Starts decoding a VOR. Refused when outside the captured band or
+    /// already decoded.
+    pub fn add(&mut self, frequency_mhz: f64, dumps: DumpOptions) -> Result<(), String> {
+        self.check(frequency_mhz)?;
+        let channel = self.new_channel(frequency_mhz * 1e6, dumps);
         self.channels.push(channel);
         Ok(())
+    }
+
+    /// Starts decoding an ILS localizer, one frame per `window_seconds`
+    /// (longer than the chunks): see [`take_frames`](Self::take_frames).
+    /// Refused as a VOR would be.
+    pub fn add_localizer(&mut self, frequency_mhz: f64, window_seconds: f64) -> Result<(), String> {
+        self.check(frequency_mhz)?;
+        let localizer = self.new_localizer(frequency_mhz * 1e6, window_seconds);
+        self.localizers.push(localizer);
+        Ok(())
+    }
+
+    /// Stops decoding a localizer; false if it was not decoded.
+    pub fn remove_localizer(&mut self, frequency_mhz: f64) -> bool {
+        let Some(k) = self.localizer(frequency_mhz * 1e6) else {
+            return false;
+        };
+        let frequency_hz = self.localizers.remove(k).frequency_hz;
+        self.audio.take_if(|(f, _)| (*f - frequency_hz).abs() < 1.0);
+        true
+    }
+
+    /// The localizers' frames completed since last asked.
+    pub fn take_frames(&mut self) -> Vec<IlsFrame> {
+        std::mem::take(&mut self.frames)
     }
 
     /// Stops decoding a VOR and closes its files; false if it was not decoded.
@@ -184,7 +254,8 @@ impl VorChannels {
         Ok(true)
     }
 
-    /// Plays one VOR's audio (the first decoded when `frequency_mhz` is None).
+    /// Plays one VOR's or localizer's audio (the first VOR's when
+    /// `frequency_mhz` is None).
     pub fn set_audio(&mut self, audio: AudioOutput, frequency_mhz: Option<f64>) {
         let frequency_hz = frequency_mhz
             .map(|f| f * 1e6)
@@ -200,14 +271,14 @@ impl VorChannels {
     }
 
     /// Follows a retuned source: the channels keep decoding at their
-    /// offsets from the new centre. Returns the VORs now outside the band
+    /// offsets from the new centre. Returns those now outside the band
     /// (still listed, decoding noise until removed or retuned back).
     pub fn retune(&mut self, center_mhz: f64) -> Vec<f64> {
         self.center_hz = center_mhz * 1e6;
-        self.channels
-            .iter()
-            .filter(|c| !covers(self.sample_rate, self.center_hz, c.frequency_hz))
-            .map(|c| c.frequency_hz / 1e6)
+        let vors = self.channels.iter().map(|c| c.frequency_hz);
+        vors.chain(self.localizers.iter().map(|l| l.frequency_hz))
+            .filter(|&f| !covers(self.sample_rate, self.center_hz, f))
+            .map(|f| f / 1e6)
             .collect()
     }
 
@@ -226,6 +297,11 @@ impl VorChannels {
             .into_iter()
             .map(|(f, o)| self.new_channel(f, o))
             .collect();
+        self.localizers = self
+            .localizers
+            .iter()
+            .map(|l| self.new_localizer(l.frequency_hz, l.window_seconds))
+            .collect();
         Ok(())
     }
 
@@ -241,7 +317,8 @@ impl VorChannels {
 
     /// Decodes a chunk: `start_unix` is the time of its first sample,
     /// `end_unix` of its end (the radials' timestamps). Returns the radials
-    /// whose window ended in it.
+    /// whose window ended in it; the frames of the localizers are kept for
+    /// [`take_frames`](Self::take_frames).
     pub fn process(
         &mut self,
         samples: &[Complex<f32>],
@@ -255,6 +332,20 @@ impl VorChannels {
             .iter()
             .filter(|s| s.re.abs() >= 0.98 || s.im.abs() >= 0.98)
             .count();
+        for localizer in &mut self.localizers {
+            let offset = localizer.frequency_hz - self.center_hz;
+            let audio = localizer.processor.push(samples, offset);
+            if let Some((frequency, output)) = self.audio.as_mut()
+                && (*frequency - localizer.frequency_hz).abs() < 1.0
+            {
+                output.write_morse(&audio, localizer.processor.audio_rate())?;
+            }
+            self.frames.extend(
+                localizer
+                    .processor
+                    .take_frame(end_unix, localizer.frequency_hz / 1e6),
+            );
+        }
         let mut radials = Vec::new();
         for channel in &mut self.channels {
             let offset = channel.frequency_hz - self.center_hz;

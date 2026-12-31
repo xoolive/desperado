@@ -182,7 +182,7 @@ impl Iterator for WavVorSource {
 // ──────────────────────────────────────────────────────────────────────────────
 
 /// Read a WAV file and return mono samples normalized to float.
-fn read_wav_mono<P: AsRef<Path>>(path: P) -> Result<(Vec<f64>, f64), io::Error> {
+pub(super) fn read_wav_mono<P: AsRef<Path>>(path: P) -> Result<(Vec<f64>, f64), io::Error> {
     let reader = WavReader::open(&path)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e.to_string()))?;
 
@@ -217,8 +217,9 @@ fn read_wav_mono<P: AsRef<Path>>(path: P) -> Result<(Vec<f64>, f64), io::Error> 
 }
 
 /// Parse UTC timestamp from WAV filename: GQRX's and voracious'
-/// `gqrx_20251107_182558_116000000.wav`, or `114.850_2024-10-24_10-32-28.wav`.
-fn parse_wav_start_unix<P: AsRef<Path>>(path: P) -> Option<f64> {
+/// `gqrx_20251107_182558_116000000.wav`, `cubic_20241024_103228_111755000.wav`
+/// or `114.850_2024-10-24_10-32-28.wav`.
+pub(super) fn parse_wav_start_unix<P: AsRef<Path>>(path: P) -> Option<f64> {
     if let Some(start) = crate::timestamp_helpers::parse_gqrx_start_unix(path.as_ref()) {
         return Some(start);
     }
@@ -231,14 +232,15 @@ fn parse_wav_start_unix<P: AsRef<Path>>(path: P) -> Option<f64> {
 
     let date_part = parts[1];
     let time_part = parts[2];
-    let datetime_str = format!("{} {}", date_part, time_part.replace('-', ":"));
-
-    let dt = NaiveDateTime::parse_from_str(&datetime_str, "%Y-%m-%d %H:%M:%S").ok()?;
+    let datetime_str = format!("{date_part} {time_part}");
+    let dt = ["%Y-%m-%d %H-%M-%S", "%Y%m%d %H%M%S"]
+        .iter()
+        .find_map(|format| NaiveDateTime::parse_from_str(&datetime_str, format).ok())?;
     Some(dt.and_utc().timestamp() as f64)
 }
 
 /// Get current time as Unix timestamp (seconds since epoch).
-fn unix_now_seconds() -> f64 {
+pub(super) fn unix_now_seconds() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_secs_f64())

@@ -1,14 +1,15 @@
-//! Swift bindings (UniFFI) for voracious' receiver: several VORs from one
-//! SDR or recording, decoded on a thread of their own, controlled while
-//! running (VORs added or removed, gain, tuning, sample rate), with radials
-//! and other events coming back through a listener the application
-//! implements.
+//! Swift bindings (UniFFI) for voracious' receiver: several VORs and ILS
+//! localizers from one SDR or recording, decoded on a thread of their own,
+//! controlled while running (VORs and localizers added or removed, gain,
+//! tuning, sample rate), with radials, localizer frames and other events
+//! coming back through a listener the application implements.
 //!
-//! Radials carry their numbers and the JSON line the `voracious` command
+//! Both carry their numbers and the JSON line the `voracious` command
 //! prints, so that readers of its output read these unchanged.
 
 use std::sync::{Arc, Mutex};
 
+use voracious::decoders::{IlsFrame, IlsSide};
 use voracious::receiver::{self, DumpOptions, ReceiverConfig, ReceiverEvent, VorReceiver};
 use voracious::{IqFormat, VorRadial};
 
@@ -81,6 +82,21 @@ pub struct VorRequest {
     pub recording: Option<Recording>,
 }
 
+/// An ILS localizer to decode.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct IlsRequest {
+    pub frequency_mhz: f64,
+    /// One observation per window, seconds: at least 0.5, 1 when zero. Longer
+    /// windows are steadier, and take noise for a localizer less often.
+    #[uniffi(default = 1.0)]
+    pub window_seconds: f64,
+}
+
+/// A window in seconds: 1 by default, long enough for the spread of the DDM.
+fn ils_window(seconds: f64) -> f64 {
+    if seconds > 0.0 { seconds.max(0.5) } else { 1.0 }
+}
+
 /// Tuner gain.
 #[derive(Debug, Clone, uniffi::Enum)]
 pub enum GainSetting {
@@ -138,6 +154,76 @@ pub struct VorObservation {
     pub json: String,
 }
 
+/// Where the aircraft is from the localizer's centreline, on approach.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, uniffi::Enum)]
+pub enum LocalizerSide {
+    /// Left of the centreline (fly right).
+    Left,
+    /// Within a tenth of the needle's full scale.
+    OnCourse,
+    /// Right of the centreline (fly left).
+    Right,
+    /// No usable signal.
+    Unknown,
+}
+
+/// One window of one ILS localizer.
+#[derive(Debug, Clone, uniffi::Record)]
+pub struct IlsObservation {
+    /// The window's end, seconds since 1970 (UTC).
+    pub timestamp: f64,
+    pub frequency_mhz: f64,
+    /// Difference in depth of modulation (ICAO): positive on the left of the
+    /// centreline on approach, 0.155 at the needle's full scale. It means
+    /// nothing when not `valid`.
+    pub ddm: f64,
+    /// The input had no carrier (WAV): side and centreline are reliable, the
+    /// scale of `ddm` is approximate.
+    pub ddm_estimated: bool,
+    /// Spread of the DDM within the window, same unit: noise, multipath and
+    /// the aircraft's movement.
+    pub ddm_std: Option<f64>,
+    pub side: LocalizerSide,
+    /// The localizer was received. Not a navigation flag.
+    pub valid: bool,
+    /// The latest Morse identifier read, kept from window to window.
+    pub ident: Option<String>,
+    pub snr_90hz_db: Option<f64>,
+    pub snr_150hz_db: Option<f64>,
+    /// Sum of the modulation depths, 40 % for a localizer (I/Q only).
+    pub modulation_sum_pct: Option<f64>,
+    /// Power in the channel, dBFS (I/Q only).
+    pub level_dbfs: Option<f64>,
+    /// The line `voracious` prints for it.
+    pub json: String,
+}
+
+impl From<&IlsFrame> for IlsObservation {
+    fn from(frame: &IlsFrame) -> Self {
+        let quality = frame.signal_quality.as_ref();
+        Self {
+            timestamp: frame.timestamp,
+            frequency_mhz: frame.frequency_mhz,
+            ddm: frame.ddm,
+            ddm_estimated: frame.ddm_estimated,
+            ddm_std: quality.and_then(|q| q.ddm_std),
+            side: match frame.side {
+                IlsSide::Left => LocalizerSide::Left,
+                IlsSide::OnCourse => LocalizerSide::OnCourse,
+                IlsSide::Right => LocalizerSide::Right,
+                IlsSide::Unknown => LocalizerSide::Unknown,
+            },
+            valid: frame.valid,
+            ident: frame.ident.clone(),
+            snr_90hz_db: quality.map(|q| q.snr_90hz_db),
+            snr_150hz_db: quality.map(|q| q.snr_150hz_db),
+            modulation_sum_pct: quality.and_then(|q| q.modulation_sum_pct),
+            level_dbfs: quality.and_then(|q| q.level_dbfs),
+            json: serde_json::to_string(frame).unwrap_or_default(),
+        }
+    }
+}
+
 fn number(value: &str) -> Option<f64> {
     value.trim_start_matches(['<', '>']).parse().ok()
 }
@@ -164,7 +250,9 @@ impl From<&VorRadial> for VorObservation {
 #[uniffi::export(with_foreign)]
 pub trait ReceiverListener: Send + Sync {
     fn on_radial(&self, observation: VorObservation);
-    /// The device was retuned; these VORs are now outside its band.
+    fn on_localizer(&self, observation: IlsObservation);
+    /// The device was retuned; these VORs and localizers are now outside its
+    /// band.
     fn on_retuned(&self, center_mhz: f64, outside_mhz: Vec<f64>);
     /// The device was reopened at this sample rate.
     fn on_sample_rate(&self, sample_rate: u32);
@@ -179,7 +267,8 @@ pub trait ReceiverListener: Send + Sync {
     fn on_stopped(&self);
 }
 
-/// A receiver decoding VORs from one source on its own thread.
+/// A receiver decoding VORs and ILS localizers from one source on its own
+/// thread.
 #[derive(uniffi::Object)]
 pub struct Receiver {
     inner: Mutex<Option<VorReceiver>>,
@@ -211,12 +300,14 @@ impl Receiver {
 
 #[uniffi::export]
 impl Receiver {
-    /// Opens the source and starts decoding `vors` from its first sample.
-    #[uniffi::constructor]
+    /// Opens the source and starts decoding `vors` and `localizers` from its
+    /// first sample.
+    #[uniffi::constructor(default(localizers = []))]
     pub fn start(
         settings: ReceiverSettings,
         vors: Vec<VorRequest>,
         listener: Arc<dyn ReceiverListener>,
+        localizers: Vec<IlsRequest>,
     ) -> Result<Arc<Self>, VoraciousError> {
         let mut config =
             ReceiverConfig::new(settings.input, settings.sample_rate, settings.center_mhz);
@@ -234,9 +325,16 @@ impl Receiver {
             .into_iter()
             .map(|v| (v.frequency_mhz, dumps(v.recording)))
             .collect();
-        let receiver = VorReceiver::start(config, vors, move |event| match event {
+        let localizers = localizers
+            .into_iter()
+            .map(|l| (l.frequency_mhz, ils_window(l.window_seconds)))
+            .collect();
+        let on_event = move |event| match event {
             ReceiverEvent::Radial(radial) => {
                 listener.on_radial(VorObservation::from(radial.as_ref()))
+            }
+            ReceiverEvent::Localizer(frame) => {
+                listener.on_localizer(IlsObservation::from(frame.as_ref()))
             }
             ReceiverEvent::Retuned {
                 center_mhz,
@@ -254,8 +352,9 @@ impl Receiver {
                 listener.on_spectrum(line.center_mhz, line.sample_rate, line.power_db)
             }
             ReceiverEvent::Stopped => listener.on_stopped(),
-        })
-        .map_err(|e| VoraciousError::Source(e.to_string()))?;
+        };
+        let receiver = VorReceiver::start_with_localizers(config, vors, localizers, on_event)
+            .map_err(|e| VoraciousError::Source(e.to_string()))?;
         Ok(Arc::new(Self {
             inner: Mutex::new(Some(receiver)),
         }))
@@ -268,6 +367,17 @@ impl Receiver {
 
     pub fn remove_vor(&self, frequency_mhz: f64) -> Result<(), VoraciousError> {
         self.with(|r| r.remove_vor(frequency_mhz))
+    }
+
+    /// Starts decoding an ILS localizer; refused when outside the captured
+    /// band.
+    pub fn add_localizer(&self, localizer: IlsRequest) -> Result<(), VoraciousError> {
+        let window = ils_window(localizer.window_seconds);
+        self.with(|r| r.add_localizer(localizer.frequency_mhz, window))
+    }
+
+    pub fn remove_localizer(&self, frequency_mhz: f64) -> Result<(), VoraciousError> {
+        self.with(|r| r.remove_localizer(frequency_mhz))
     }
 
     /// Devices only, without interrupting the samples.
@@ -304,7 +414,7 @@ impl Receiver {
     }
 }
 
-/// Whether a VOR lies within what a device captures around `center_mhz`.
+/// Whether a VOR or localizer lies within what a device captures around `center_mhz`.
 #[uniffi::export]
 pub fn covers(sample_rate: u32, center_mhz: f64, frequency_mhz: f64) -> bool {
     receiver::covers(sample_rate, center_mhz * 1e6, frequency_mhz * 1e6)
@@ -393,46 +503,48 @@ pub fn find_vors(path: String) -> Result<Vec<FoundVor>, VoraciousError> {
     .map_err(|e| VoraciousError::Source(e.to_string()))
 }
 
-/// A WAV of one VOR's AM audio (GQRX's, or kept by voracious) decoded on a
-/// thread of its own, as fast as it can be read.
+/// A WAV of the AM audio of one VOR (GQRX's, or kept by voracious) or of one
+/// ILS localizer, decoded on a thread of its own, as fast as it can be read.
 #[derive(uniffi::Object)]
 pub struct WavDecoding {
     cancelled: Arc<std::sync::atomic::AtomicBool>,
     worker: Mutex<Option<std::thread::JoinHandle<()>>>,
 }
 
-#[uniffi::export]
 impl WavDecoding {
-    #[uniffi::constructor]
-    pub fn start(
-        path: String,
-        frequency_mhz: f64,
+    /// `open` runs on the thread: the sources hold a sound output, not Send.
+    fn spawn<T, S, O>(
+        open: O,
+        observed: fn(&dyn ReceiverListener, &T),
         listener: Arc<dyn ReceiverListener>,
-    ) -> Result<Arc<Self>, VoraciousError> {
+    ) -> Result<Arc<Self>, VoraciousError>
+    where
+        T: 'static,
+        S: Iterator<Item = std::io::Result<T>>,
+        O: FnOnce() -> std::io::Result<S> + Send + 'static,
+    {
         let cancelled = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop = cancelled.clone();
         let (ready_tx, ready_rx) = std::sync::mpsc::sync_channel(1);
         let worker = std::thread::Builder::new()
             .name("voracious-wav".into())
             .spawn(move || {
-                // Opened here: the source holds a sound output, not Send.
-                let source =
-                    match voracious::WavVorSource::new(&path, frequency_mhz, 3.0, 15.0, false) {
-                        Ok(source) => {
-                            let _ = ready_tx.send(Ok(()));
-                            source
-                        }
-                        Err(e) => {
-                            let _ = ready_tx.send(Err(e.to_string()));
-                            return;
-                        }
-                    };
-                for radial in source {
+                let source = match open() {
+                    Ok(source) => {
+                        let _ = ready_tx.send(Ok(()));
+                        source
+                    }
+                    Err(e) => {
+                        let _ = ready_tx.send(Err(e.to_string()));
+                        return;
+                    }
+                };
+                for item in source {
                     if stop.load(std::sync::atomic::Ordering::Relaxed) {
                         break;
                     }
-                    match radial {
-                        Ok(radial) => listener.on_radial(VorObservation::from(&radial)),
+                    match item {
+                        Ok(item) => observed(listener.as_ref(), &item),
                         Err(e) => {
                             listener.on_error(e.to_string());
                             break;
@@ -451,6 +563,46 @@ impl WavDecoding {
             worker: Mutex::new(Some(worker)),
         }))
     }
+}
+
+#[uniffi::export]
+impl WavDecoding {
+    /// A VOR: observations through `on_radial`.
+    #[uniffi::constructor]
+    pub fn start(
+        path: String,
+        frequency_mhz: f64,
+        listener: Arc<dyn ReceiverListener>,
+    ) -> Result<Arc<Self>, VoraciousError> {
+        Self::spawn(
+            move || voracious::WavVorSource::new(&path, frequency_mhz, 3.0, 15.0, false),
+            |listener, radial| listener.on_radial(VorObservation::from(radial)),
+            listener,
+        )
+    }
+
+    /// An ILS localizer: observations through `on_localizer`.
+    #[uniffi::constructor]
+    pub fn start_localizer(
+        path: String,
+        localizer: IlsRequest,
+        listener: Arc<dyn ReceiverListener>,
+    ) -> Result<Arc<Self>, VoraciousError> {
+        let window = ils_window(localizer.window_seconds);
+        Self::spawn(
+            move || {
+                voracious::WavIlsLocalizerSource::new(
+                    &path,
+                    localizer.frequency_mhz,
+                    window,
+                    15.0,
+                    false,
+                )
+            },
+            |listener, frame| listener.on_localizer(IlsObservation::from(frame)),
+            listener,
+        )
+    }
 
     /// Stops and waits for the thread (`on_stopped` called).
     pub fn stop(&self) {
@@ -463,7 +615,7 @@ impl WavDecoding {
     }
 }
 
-/// A VOR's Morse ident played on the sound output, as `voracious --audio`
+/// The Morse ident of a VOR or of an ILS localizer played on the sound output, as `voracious --audio`
 /// does (1020 Hz band, normalised), from an I/Q recording or a WAV, at the
 /// pace of the sound: from `from_unix` (seconds since 1970) when given.
 #[derive(uniffi::Object)]
@@ -476,11 +628,24 @@ pub struct AudioPlayback {
 enum Playing {
     Iq(Box<voracious::MultiVorSource>),
     Wav(Box<voracious::WavVorSource>),
+    LocalizerWav(Box<voracious::WavIlsLocalizerSource>),
 }
 
 impl Playing {
-    fn open(path: &str, frequency_mhz: f64) -> Result<Self, String> {
+    fn open(path: &str, frequency_mhz: f64, localizer: bool) -> Result<Self, String> {
         if path.to_ascii_lowercase().ends_with(".wav") {
+            if localizer {
+                // Windows of 0.1 s, to stop quickly; the ident is not read.
+                return voracious::WavIlsLocalizerSource::new(
+                    path,
+                    frequency_mhz,
+                    0.1,
+                    f64::INFINITY,
+                    false,
+                )
+                .map(|s| Self::LocalizerWav(Box::new(s)))
+                .map_err(|e| e.to_string());
+            }
             return voracious::WavVorSource::new(path, frequency_mhz, 3.0, 15.0, false)
                 .map(|s| Self::Wav(Box::new(s)))
                 .map_err(|e| e.to_string());
@@ -490,9 +655,12 @@ impl Playing {
         let mut config = ReceiverConfig::new(path, settings.sample_rate, settings.center_mhz);
         config.format = format(settings.format.as_deref()).map_err(|e| e.to_string())?;
         let mut source = voracious::MultiVorSource::open(&config).map_err(|e| e.to_string())?;
-        source
-            .add_vor(frequency_mhz, DumpOptions::none())
-            .map_err(|e| e.to_string())?;
+        if localizer {
+            source.add_localizer(frequency_mhz, 1.0)
+        } else {
+            source.add_vor(frequency_mhz, DumpOptions::none())
+        }
+        .map_err(|e| e.to_string())?;
         Ok(Self::Iq(Box::new(source)))
     }
 
@@ -503,6 +671,10 @@ impl Playing {
                 s.skip_to(unix);
                 Ok(())
             }
+            Self::LocalizerWav(s) => {
+                s.skip_to(unix);
+                Ok(())
+            }
         }
     }
 
@@ -510,14 +682,21 @@ impl Playing {
         match self {
             Self::Iq(s) => s.set_audio_output(audio, Some(frequency_mhz)),
             Self::Wav(s) => s.set_audio_output(audio),
+            Self::LocalizerWav(s) => s.set_audio_output(audio),
         }
     }
 
     /// One chunk; false at the end.
     fn step(&mut self) -> Result<bool, String> {
         match self {
-            Self::Iq(s) => s
-                .step()
+            Self::Iq(s) => {
+                let step = s.step().transpose();
+                // Not shown, only played
+                s.take_frames();
+                step.map(|r| r.is_some()).map_err(|e| e.to_string())
+            }
+            Self::LocalizerWav(s) => s
+                .next()
                 .transpose()
                 .map(|r| r.is_some())
                 .map_err(|e| e.to_string()),
@@ -533,18 +712,16 @@ impl Playing {
         match self {
             Self::Iq(s) => s.stop_audio(),
             Self::Wav(s) => s.stop_audio(),
+            Self::LocalizerWav(s) => s.stop_audio(),
         }
     }
 }
 
-#[uniffi::export]
 impl AudioPlayback {
-    /// Starts playing; `listener.on_stopped` when the recording ends or the
-    /// playback is stopped, `on_error` before when it fails.
-    #[uniffi::constructor]
-    pub fn start(
+    fn play(
         path: String,
         frequency_mhz: f64,
+        localizer: bool,
         from_unix: Option<f64>,
         listener: Arc<dyn ReceiverListener>,
     ) -> Result<Arc<Self>, VoraciousError> {
@@ -555,17 +732,20 @@ impl AudioPlayback {
             .name("voracious-audio".into())
             .spawn(move || {
                 // Opened here: the sound output is not Send.
-                let opened = Playing::open(&path, frequency_mhz).and_then(|mut playing| {
-                    if let Some(t) = from_unix {
-                        playing.skip_to(t)?;
-                    }
-                    // Half a second queued: paced by the sound, stopped quickly.
-                    let audio =
-                        voracious::audio::AudioOutput::open(voracious::audio::AUDIO_RATE / 2, true)
-                            .map_err(|e| e.to_string())?;
-                    playing.play(audio, frequency_mhz);
-                    Ok(playing)
-                });
+                let opened =
+                    Playing::open(&path, frequency_mhz, localizer).and_then(|mut playing| {
+                        if let Some(t) = from_unix {
+                            playing.skip_to(t)?;
+                        }
+                        // Half a second queued: paced by the sound, stopped quickly.
+                        let audio = voracious::audio::AudioOutput::open(
+                            voracious::audio::AUDIO_RATE / 2,
+                            true,
+                        )
+                        .map_err(|e| e.to_string())?;
+                        playing.play(audio, frequency_mhz);
+                        Ok(playing)
+                    });
                 let mut playing = match opened {
                     Ok(p) => {
                         let _ = ready_tx.send(Ok(()));
@@ -602,6 +782,32 @@ impl AudioPlayback {
             cancelled,
             worker: Mutex::new(Some(worker)),
         }))
+    }
+}
+
+#[uniffi::export]
+impl AudioPlayback {
+    /// Starts playing a VOR; `listener.on_stopped` when the recording ends or
+    /// the playback is stopped, `on_error` before when it fails.
+    #[uniffi::constructor]
+    pub fn start(
+        path: String,
+        frequency_mhz: f64,
+        from_unix: Option<f64>,
+        listener: Arc<dyn ReceiverListener>,
+    ) -> Result<Arc<Self>, VoraciousError> {
+        Self::play(path, frequency_mhz, false, from_unix, listener)
+    }
+
+    /// The same for an ILS localizer.
+    #[uniffi::constructor]
+    pub fn start_localizer(
+        path: String,
+        frequency_mhz: f64,
+        from_unix: Option<f64>,
+        listener: Arc<dyn ReceiverListener>,
+    ) -> Result<Arc<Self>, VoraciousError> {
+        Self::play(path, frequency_mhz, true, from_unix, listener)
     }
 
     /// Silence now; waits for the thread (`on_stopped` called).

@@ -1,4 +1,5 @@
-//! Receiving several VORs from one I/Q source, from a file or live.
+//! Receiving several VORs and ILS localizers from one I/Q source, from a
+//! file or live.
 //!
 //! - [`VorChannels`]: the decoding, independent of the source: N VORs from
 //!   one stream, each with the files it keeps ([`DumpOptions`]).
@@ -6,8 +7,8 @@
 //!   (the command line).
 //! - [`VorReceiver`]: a receiver on its own thread, controlled while it
 //!   runs (applications): add or remove VORs, set the gain, retune, change
-//!   the sample rate (the source is reopened), stop. Radials and errors come
-//!   back through a callback.
+//!   the sample rate (the source is reopened), stop. Radials, localizer
+//!   frames and errors come back through a callback.
 //!
 //! ```text
 //! SDR / file ─▶ I/Q chunks ─▶ VorChannels ─┬─ VOR 1: demodulator ─▶ radials, JSONL, WAV, I/Q
@@ -35,7 +36,7 @@ pub use dump::DumpOptions;
 pub use survey::{FoundVor, find_vors, vor_channels};
 
 use crate::audio::AudioOutput;
-use crate::decoders::VorRadial;
+use crate::decoders::{IlsFrame, VorRadial};
 use crate::device_uri::{is_device_uri, with_tuning};
 use crate::sources::iq::input::IqInput;
 use crate::timestamp_helpers::{resolve_file_start_unix, unix_now_seconds};
@@ -188,6 +189,18 @@ impl MultiVorSource {
             .map_err(io::Error::other)
     }
 
+    /// Decodes an ILS localizer too: see [`take_frames`](Self::take_frames).
+    pub fn add_localizer(&mut self, frequency_mhz: f64, window_seconds: f64) -> io::Result<()> {
+        self.channels
+            .add_localizer(frequency_mhz, window_seconds)
+            .map_err(io::Error::other)
+    }
+
+    /// The localizers' frames completed by the chunks decoded so far.
+    pub fn take_frames(&mut self) -> Vec<IlsFrame> {
+        self.channels.take_frames()
+    }
+
     pub fn set_audio_output(&mut self, audio: AudioOutput, frequency_mhz: Option<f64>) {
         self.channels.set_audio(audio, frequency_mhz);
     }
@@ -256,7 +269,10 @@ impl Iterator for MultiVorSource {
 #[derive(Debug, Clone)]
 pub enum ReceiverEvent {
     Radial(Box<VorRadial>),
-    /// The source was retuned; these VORs are now outside its band.
+    /// One window of an ILS localizer.
+    Localizer(Box<IlsFrame>),
+    /// The source was retuned; these VORs and localizers are now outside its
+    /// band.
     Retuned {
         center_mhz: f64,
         outside: Vec<f64>,
@@ -278,6 +294,8 @@ enum Command {
     Spectrum(Option<(usize, f64)>),
     AddVor(f64, DumpOptions, Sender<Result<(), String>>),
     RemoveVor(f64, Sender<Result<(), String>>),
+    AddLocalizer(f64, f64, Sender<Result<(), String>>),
+    RemoveLocalizer(f64, Sender<Result<(), String>>),
     Gain(Gain, Sender<Result<(), String>>),
     Tune(f64, Sender<Result<(), String>>),
     SampleRate(u32, Sender<Result<(), String>>),
@@ -298,6 +316,17 @@ impl VorReceiver {
         vors: Vec<(f64, DumpOptions)>,
         on_event: impl FnMut(ReceiverEvent) + Send + 'static,
     ) -> io::Result<Self> {
+        Self::start_with_localizers(config, vors, Vec::new(), on_event)
+    }
+
+    /// The same with ILS localizers: their frequencies (MHz) and windows
+    /// (seconds).
+    pub fn start_with_localizers(
+        config: ReceiverConfig,
+        vors: Vec<(f64, DumpOptions)>,
+        localizers: Vec<(f64, f64)>,
+        on_event: impl FnMut(ReceiverEvent) + Send + 'static,
+    ) -> io::Result<Self> {
         let (commands, inbox) = unbounded();
         let (ready_tx, ready_rx) = bounded(1);
         let worker = std::thread::Builder::new()
@@ -306,6 +335,11 @@ impl VorReceiver {
                 let opened = Worker::open(config).and_then(|mut w| {
                     for (frequency, dumps) in vors {
                         w.channels.add(frequency, dumps).map_err(io::Error::other)?;
+                    }
+                    for (frequency, window) in localizers {
+                        w.channels
+                            .add_localizer(frequency, window)
+                            .map_err(io::Error::other)?;
                     }
                     Ok(w)
                 });
@@ -347,6 +381,16 @@ impl VorReceiver {
 
     pub fn remove_vor(&self, frequency_mhz: f64) -> Result<(), String> {
         self.ask(|r| Command::RemoveVor(frequency_mhz, r))
+    }
+
+    /// Starts decoding an ILS localizer, one frame per `window_seconds`;
+    /// refused when outside the captured band.
+    pub fn add_localizer(&self, frequency_mhz: f64, window_seconds: f64) -> Result<(), String> {
+        self.ask(|r| Command::AddLocalizer(frequency_mhz, window_seconds, r))
+    }
+
+    pub fn remove_localizer(&self, frequency_mhz: f64) -> Result<(), String> {
+        self.ask(|r| Command::RemoveLocalizer(frequency_mhz, r))
     }
 
     /// Live sources only; applied without interrupting the samples.
@@ -515,7 +559,11 @@ impl Worker {
             {
                 on_event(ReceiverEvent::Spectrum(line));
             }
-            match self.channels.process(&samples, start, end) {
+            let processed = self.channels.process(&samples, start, end);
+            for frame in self.channels.take_frames() {
+                on_event(ReceiverEvent::Localizer(Box::new(frame)));
+            }
+            match processed {
                 Ok(radials) => radials
                     .into_iter()
                     .for_each(|r| on_event(ReceiverEvent::Radial(Box::new(r)))),
@@ -541,6 +589,17 @@ impl Worker {
                     on_event(ReceiverEvent::Files(files));
                 }
                 let _ = reply.send(result);
+            }
+            Command::AddLocalizer(frequency, window, reply) => {
+                let _ = reply.send(self.channels.add_localizer(frequency, window));
+            }
+            Command::RemoveLocalizer(frequency, reply) => {
+                let removed = self.channels.remove_localizer(frequency);
+                let _ = reply.send(
+                    removed
+                        .then_some(())
+                        .ok_or_else(|| format!("{frequency} MHz is not decoded")),
+                );
             }
             Command::Gain(gain, reply) => {
                 let result = match &self.feed {

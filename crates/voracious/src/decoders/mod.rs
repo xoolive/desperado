@@ -14,6 +14,7 @@
 
 pub mod error;
 pub mod ils_loc;
+pub mod ils_processor;
 pub mod metrics;
 pub mod morse;
 pub mod vor;
@@ -26,6 +27,7 @@ pub use ils_loc::{
     IlsLocalizerDemodulator, IlsMorseCandidate, IlsMorseDebugInfo, IlsSide, IlsSignalQuality,
     compute_ddm, estimate_ddm,
 };
+pub use ils_processor::IlsProcessor;
 pub use metrics::{ChannelMeter, compute_ils_quality, compute_signal_quality};
 pub use morse::MorseDecodeAttempt;
 pub use vor::{
