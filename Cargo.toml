@@ -7,7 +7,6 @@ version = "0.6.0"
 edition = "2024"
 authors = ["Xavier Olive <git@xoolive.org>"]
 license = "MIT"
-homepage = "https://github.com/xoolive/desperado"
 repository = "https://github.com/xoolive/desperado"
 
 [workspace.metadata.release]
