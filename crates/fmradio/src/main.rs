@@ -43,6 +43,7 @@
 mod digital_files;
 
 use crossbeam::channel;
+use desperado::waterfall::{self, Waterfall, WaterfallView};
 use desperado::wav::{WavFormat, WavWriter};
 use fmradio::digital::{DigitalCompanion, DigitalReception};
 use fmradio::{FmReceiver, RdsInfo};
@@ -59,7 +60,11 @@ use tracing::{Level, info, warn};
 use tracing_subscriber::prelude::*;
 
 use clap::{ArgAction, Parser};
-use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, MouseButton,
+    MouseEventKind,
+};
+use crossterm::execute;
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use desperado::rtlsdr::RtlSdrMessage;
 use desperado::sdr::{gain_steps_for_source, is_device_uri};
@@ -68,7 +73,7 @@ use desperado::{DeviceConfig, Gain, IqAsyncSource, IqFormat};
 use ratatui::{
     Terminal, TerminalOptions, Viewport,
     backend::CrosstermBackend,
-    layout::{Constraint, Layout},
+    layout::{Constraint, Layout, Rect},
     text::{Line, Span},
     widgets::{Block, Borders, Paragraph},
 };
@@ -304,12 +309,15 @@ impl TuiState {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn spawn_inline_tui(
     state: Arc<Mutex<TuiState>>,
+    waterfall: Arc<Mutex<Waterfall>>,
     running: Arc<AtomicBool>,
     stereo_enabled: Arc<AtomicBool>,
     adjust_tx: tokio::sync::mpsc::UnboundedSender<RtlSdrMessage>,
     can_hard_retune: bool,
+    can_pick: bool,
     gain_steps: Vec<f64>,
 ) -> thread::JoinHandle<()> {
     thread::spawn(move || {
@@ -318,8 +326,9 @@ fn spawn_inline_tui(
         let mut terminal = match Terminal::with_options(
             backend,
             TerminalOptions {
-                // The statistics, two lines of digital services, the keys.
-                viewport: Viewport::Inline(18),
+                // The statistics, two lines of digital services, the band, the
+                // keys; less in a small terminal.
+                viewport: Viewport::Inline(18 + waterfall::ROWS),
             },
         ) {
             Ok(t) => t,
@@ -329,8 +338,15 @@ fn spawn_inline_tui(
             }
         };
 
+        let _ = execute!(stderr(), EnableMouseCapture);
+        let mut view = WaterfallView::new(&stderr());
+        // The digital services on the screen, for clicks.
+        let mut buttons: Vec<(Rect, Option<u16>)> = Vec::new();
+
         while running.load(Ordering::Relaxed) {
-            if let Ok(s) = state.lock() {
+            // The receiver does not wait for the terminal.
+            let snapshot = state.lock().ok().map(|s| s.clone());
+            if let Some(s) = snapshot {
                 let rds_bler = if s.rds_total_blocks > 0 {
                     100.0 * (1.0 - s.rds_valid_blocks as f64 / s.rds_total_blocks as f64)
                 } else {
@@ -350,15 +366,25 @@ fn spawn_inline_tui(
                         .as_ref()
                         .map(|digital| digital_lines(digital, s.digital_service))
                         .unwrap_or_default();
-                    let height = 15 + digital.len() as u16;
-                    let chunks =
-                        Layout::vertical([Constraint::Length(height), Constraint::Length(1)])
-                            .split(area);
-
-                    let body = chunks[0];
-                    let footer = chunks[1];
-                    let stats_area = body;
-                    let inner = stats_area.width.saturating_sub(4) as usize;
+                    // The waterfall has what the borders, the statistics and
+                    // the keys leave.
+                    let text_rows = 13 + digital.len() as u16;
+                    let band_rows = area.height.saturating_sub(text_rows + 3);
+                    let band_rows = band_rows.min(waterfall::ROWS);
+                    let [body, footer] = Layout::vertical([
+                        Constraint::Length(text_rows + band_rows + 2),
+                        Constraint::Length(1),
+                    ])
+                    .areas(area);
+                    let frame = Block::default()
+                        .title(title)
+                        .title_style(Style::new().fg(Color::Blue).add_modifier(Modifier::BOLD))
+                        .borders(Borders::ALL);
+                    let [band, stats_area] =
+                        Layout::vertical([Constraint::Length(band_rows), Constraint::Min(0)])
+                            .areas(frame.inner(body));
+                    f.render_widget(frame, body);
+                    let inner = body.width.saturating_sub(4) as usize;
                     let src = one_line(&s.source, inner.saturating_sub(9));
                     let ps = one_line(&s.rds_ps, inner.saturating_sub(10));
                     let rt = one_line(&s.rds_rt, inner.saturating_sub(10));
@@ -430,13 +456,13 @@ fn spawn_inline_tui(
                     ];
                     // Below the RDS, above the second rule.
                     lines.splice(8..8, digital);
-                    let p = Paragraph::new(lines).block(
-                        Block::default()
-                            .title(title)
-                            .title_style(Style::new().fg(Color::Blue).add_modifier(Modifier::BOLD))
-                            .borders(Borders::ALL),
-                    );
-                    f.render_widget(p, stats_area);
+                    f.render_widget(Paragraph::new(lines), stats_area);
+                    let row = Rect::new(stats_area.x, stats_area.y + 8, stats_area.width, 1);
+                    buttons = s
+                        .digital
+                        .as_ref()
+                        .map(|digital| service_buttons(digital, row.intersection(stats_area)))
+                        .unwrap_or_default();
 
                     let dim = Style::default().add_modifier(Modifier::DIM);
                     let mut controls = vec![Span::styled("(Esc/Q) quit", dim)];
@@ -459,12 +485,35 @@ fn spawn_inline_tui(
                     let keys = controls.into_iter().flat_map(|key| [rule.clone(), key]);
                     let footer_widget = Paragraph::new(Line::from_iter(keys.skip(1))).centered();
                     f.render_widget(footer_widget, footer);
+
+                    if let Ok(waterfall) = waterfall.lock() {
+                        let station_hz = f64::from(s.center_freq_hz);
+                        let label = format!("{}", station_hz / 1e6);
+                        view.render(f, band, &waterfall, station_hz, &label);
+                    }
                 });
+                let _ = view.flush(&mut stderr());
             }
 
-            if event::poll(Duration::from_millis(1)).unwrap_or(false) {
+            // All that came since the last frame: the mouse says a lot.
+            let mut wait = Duration::from_millis(50);
+            while event::poll(std::mem::take(&mut wait)).unwrap_or(false) {
                 match event::read() {
+                    Ok(Event::Mouse(mouse))
+                        if mouse.kind == MouseEventKind::Down(MouseButton::Left) =>
+                    {
+                        let at = (mouse.column, mouse.row);
+                        let button = buttons.iter().find(|(area, _)| area.contains(at.into()));
+                        if let Some(&(_, service)) = button {
+                            if let Ok(mut s) = state.lock() {
+                                s.digital_service = service;
+                            }
+                        } else if can_pick && let Some(hz) = view.frequency_at(at.0, at.1) {
+                            let _ = adjust_tx.send(RtlSdrMessage::Frequency(snap(hz)));
+                        }
+                    }
                     Ok(Event::Resize(_, _)) => {
+                        let _ = view.clear(&mut stderr());
                         let _ = terminal.autoresize();
                         let _ = terminal.clear();
                     }
@@ -548,10 +597,10 @@ fn spawn_inline_tui(
                     _ => {}
                 }
             }
-
-            thread::sleep(Duration::from_millis(250));
         }
 
+        let _ = execute!(stderr(), DisableMouseCapture);
+        let _ = view.clear(&mut stderr());
         let _ = terminal.clear();
         let _ = terminal.show_cursor();
         let _ = disable_raw_mode();
@@ -567,19 +616,14 @@ const DIGITAL_COLOR: Color = Color::Cyan;
 fn digital_lines(digital: &DigitalReception, chosen: Option<u16>) -> Vec<Line<'static>> {
     let color = Style::default().fg(DIGITAL_COLOR);
     let bold = color.add_modifier(Modifier::BOLD);
-    let mut spans = vec![
-        Span::styled(format!(" {} ", digital.system.name()), bold),
-        Span::styled("(D) ", color),
-    ];
-    let ids = digital.services.iter().map(|service| service.id);
-    for service in std::iter::once(None).chain(ids.map(Some)) {
-        let name = service.map_or_else(|| "FM".to_string(), |id| digital.system.service_name(id));
+    let mut spans = vec![Span::styled(digital_heading(digital), bold)];
+    for (service, name) in service_names(digital) {
         let style = if service == chosen {
             bold.add_modifier(Modifier::REVERSED)
         } else {
             color
         };
-        spans.push(Span::styled(format!(" {name} "), style));
+        spans.push(Span::styled(name, style));
     }
     spans.push(Span::styled(
         format!("  MER {:.1} dB", digital.mer_db),
@@ -605,6 +649,38 @@ fn digital_lines(digital: &DigitalReception, chosen: Option<u16>) -> Vec<Line<'s
         lines.push(Line::styled(format!(" {}", texts.join(" – ")), color));
     }
     lines
+}
+
+/// Before the services: the system, and the key.
+fn digital_heading(digital: &DigitalReception) -> String {
+    format!(" {} (D) ", digital.system.name())
+}
+
+/// FM (None) and the digital services, as they show side by side.
+fn service_names(digital: &DigitalReception) -> Vec<(Option<u16>, String)> {
+    let ids = digital.services.iter().map(|service| service.id);
+    std::iter::once((None, " FM ".to_string()))
+        .chain(ids.map(|id| (Some(id), format!(" {} ", digital.system.service_name(id)))))
+        .collect()
+}
+
+/// Where each service shows in the row of the services.
+fn service_buttons(digital: &DigitalReception, row: Rect) -> Vec<(Rect, Option<u16>)> {
+    let mut x = row.x + digital_heading(digital).chars().count() as u16;
+    service_names(digital)
+        .into_iter()
+        .map(|(service, name)| {
+            let width = name.chars().count() as u16;
+            let area = Rect::new(x, row.y, width, row.height);
+            x += width;
+            (area.intersection(row), service)
+        })
+        .collect()
+}
+
+/// The station clicked: on the 50 kHz grid of FM.
+fn snap(hz: f64) -> u32 {
+    (hz / 50e3).round() as u32 * 50_000
 }
 
 /// FM, then each digital service, then FM again.
@@ -768,6 +844,7 @@ async fn main() -> desperado::Result<()> {
         gain: effective_gain,
     }));
     let app_running = Arc::new(AtomicBool::new(true));
+    let waterfall = Arc::new(Mutex::new(Waterfall::new()));
     let tui_thread = if args.tui {
         let can_hard_retune = args.source.starts_with("rtlsdr://")
             || args.source.starts_with("airspy://")
@@ -775,10 +852,12 @@ async fn main() -> desperado::Result<()> {
         let gain_steps = gain_steps_for_source(&args.source);
         Some(spawn_inline_tui(
             tui_state.clone(),
+            waterfall.clone(),
             app_running.clone(),
             stereo_enabled.clone(),
             adjust_tx.clone(),
             can_hard_retune,
+            can_hard_retune || is_file_like_source(&args.source),
             gain_steps,
         ))
     } else {
@@ -821,6 +900,7 @@ async fn main() -> desperado::Result<()> {
         &queue,
         wav_writer.as_mut(),
         args.tui.then(|| tui_state.clone()),
+        args.tui.then_some(waterfall),
         stereo_enabled.clone(),
         &mut adjust_rx,
         &mut current_center_hz,
@@ -1008,6 +1088,7 @@ async fn run(
     queue: &channel::Receiver<f32>,
     mut wav_writer: Option<&mut WavWriter>,
     tui_state: Option<Arc<Mutex<TuiState>>>,
+    waterfall: Option<Arc<Mutex<Waterfall>>>,
     stereo_enabled: Arc<AtomicBool>,
     adjust_rx: &mut tokio::sync::mpsc::UnboundedReceiver<RtlSdrMessage>,
     current_center_hz: &mut u32,
@@ -1019,9 +1100,11 @@ async fn run(
         .raw_out
         .then(|| RawOut::new(fm.mpx_rate(), args.resample_out));
 
+    // The centre of the band: a recording keeps its own.
+    let mut tuning_hz = tuning_freq_from_center(*current_center_hz, args.offset_freq_hz());
+
     // The digital services of the station, on the dashboard only.
-    let companion = |station_hz: u32| {
-        let tuning_hz = tuning_freq_from_center(station_hz, args.offset_freq_hz());
+    let companion = |tuning_hz: u32, station_hz: u32| {
         DigitalCompanion::new(
             args.sample_rate_hz(),
             f64::from(tuning_hz),
@@ -1030,7 +1113,7 @@ async fn run(
     };
     let mut digital = tui_state
         .is_some()
-        .then(|| companion(*current_center_hz))
+        .then(|| companion(tuning_hz, *current_center_hz))
         .flatten();
 
     while let Some(chunk) = next_while_running(iq_source, &running).await {
@@ -1044,10 +1127,25 @@ async fn run(
                 RtlSdrMessage::Frequency(desired_center)
                     if desired_center != *current_center_hz =>
                 {
-                    let tuning_freq =
-                        tuning_freq_from_center(desired_center, args.offset_freq_hz());
-                    match iq_source.tune(tuning_freq) {
+                    let tuning_freq = if is_file_source {
+                        tuning_hz
+                    } else {
+                        tuning_freq_from_center(desired_center, args.offset_freq_hz())
+                    };
+                    // Elsewhere in a recording: within its band, sidebands
+                    // included.
+                    let reach = (args.sample_rate_hz() / 2).saturating_sub(100_000);
+                    if desired_center.abs_diff(tuning_freq) > reach {
+                        continue;
+                    }
+                    let tuned = if is_file_source {
+                        Ok(())
+                    } else {
+                        iq_source.tune(tuning_freq)
+                    };
+                    match tuned {
                         Ok(()) => {
+                            tuning_hz = tuning_freq;
                             *current_center_hz = desired_center;
                             // Demodulation, stereo and RDS start again.
                             fm.set_station(tuning_freq as f64, desired_center as f64);
@@ -1058,10 +1156,14 @@ async fn run(
                                 s.show_rds(&RdsInfo::default());
                                 s.digital = None;
                                 s.digital_service = None;
-                                digital = companion(desired_center);
+                                digital = companion(tuning_hz, desired_center);
                             }
                             // Samples still in flight from the previous frequency.
-                            settle_drop_chunks = 12;
+                            if !is_file_source {
+                                settle_drop_chunks = 12;
+                            }
+                            // Heard now, not after the sound already waiting.
+                            while queue.try_recv().is_ok() {}
                         }
                         Err(e) => {
                             warn!("Retune failed: {}", e);
@@ -1082,6 +1184,12 @@ async fn run(
         if settle_drop_chunks > 0 {
             settle_drop_chunks -= 1;
             continue;
+        }
+
+        if let Some(waterfall) = &waterfall
+            && let Ok(mut waterfall) = waterfall.lock()
+        {
+            waterfall.feed(&chunk, args.sample_rate_hz(), f64::from(tuning_hz));
         }
 
         fm.stereo_enabled = stereo_enabled.load(Ordering::Relaxed);
@@ -1310,6 +1418,12 @@ mod tests {
     }
 
     #[test]
+    fn a_click_is_on_the_fm_grid() {
+        assert_eq!(snap(106.437e6), 106_450_000);
+        assert_eq!(snap(106.112e6), 106_100_000);
+    }
+
+    #[test]
     fn the_digital_key_goes_round_the_services() {
         let service = |id| DigitalService {
             id,
@@ -1333,6 +1447,21 @@ mod tests {
         assert_eq!(
             text(&lines[0]),
             " CDR (D)  FM  701  703   MER 14.0 dB  waiting…"
+        );
+        // Each is clicked where it shows.
+        let line = text(&lines[0]);
+        let buttons = service_buttons(&digital, Rect::new(3, 7, 60, 1));
+        let shown = |area: Rect| &line[usize::from(area.x - 3)..usize::from(area.right() - 3)];
+        assert_eq!(
+            buttons
+                .iter()
+                .map(|&(area, id)| (shown(area), area.y, id))
+                .collect::<Vec<_>>(),
+            [
+                (" FM ", 7, None),
+                (" 701 ", 7, Some(701)),
+                (" 703 ", 7, Some(703))
+            ]
         );
 
         digital.system = DigitalSystem::Hd;

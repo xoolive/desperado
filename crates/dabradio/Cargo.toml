@@ -44,5 +44,6 @@ cli = [
     "dep:crossbeam-channel", "dep:tokio", "dep:futures", "dep:viuer",
     "dep:ratatui", "dep:crossterm",
     "desperado/rtlsdr", "desperado/airspy", "desperado/hackrf",
+    "desperado/tui",
 ]
 soapy = ["desperado/soapy"]

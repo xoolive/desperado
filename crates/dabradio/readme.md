@@ -13,6 +13,7 @@ A high-performance, production-ready decoder for DAB (Digital Audio Broadcasting
 - **Programme Associated Data (PAD)** — Extract DLS text metadata and MOT slideshow images
   - **DLS (Dynamic Label Segment)**: Song titles, artist names, and text metadata
   - **MOT (Multimedia Object Transfer)**: Album art and slideshow images (JPEG/PNG)
+- **Dashboard** (`--tui`) — Services, titles, slideshow and a waterfall of the channel: images in Ghostty and Kitty, coloured half blocks for the waterfall elsewhere. A click chooses a service, or in the waterfall goes to the DAB channel there
 - **JSON output** — Service listings as JSON for programmatic access
 - **Multiple input formats** — cu8, cs8, cs16, cf32 IQ samples from files or network streams
 - **Real-time audio playback** — Streams decoded audio directly to soundcard via tinyaudio
