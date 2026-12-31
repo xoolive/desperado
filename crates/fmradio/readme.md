@@ -72,9 +72,15 @@ Extract RDS data as JSON (newline-delimited, one group per line):
 cargo run --release -p fmradio -- rtlsdr:// -c 98.1M
 ```
 
+### Dashboard
+
+`--tui` shows the station, its RDS and a waterfall of the captured band. The waterfall is an image in terminals with the Kitty graphics protocol (Ghostty, Kitty), and coloured half blocks elsewhere, tmux included. It takes the rows the statistics leave: 29 rows show all of it, 24 a shorter one.
+
+A click in the waterfall goes to the station there: a device retunes, a recording stays within its band. With the mouse in use, most terminals select text with Shift held.
+
 ### Digital services next to a station (CDR, HD Radio)
 
-Some FM stations carry digital sidebands: China Digital Radio (GY/T 268) in China, HD Radio (NRSC-5) in the Americas. With `--tui`, both are looked for next to the station; the services found are shown with what they play, and `D` goes from FM to each of them and back.
+Some FM stations carry digital sidebands: China Digital Radio (GY/T 268) in China, HD Radio (NRSC-5) in the Americas. With `--tui`, both are looked for next to the station; the services found are shown with what they play, and `D` goes from FM to each of them and back; a click chooses one.
 
 `--digital` writes the sound of each service to its own file, and prints the reception quality and what the station tells about itself:
 

@@ -8,6 +8,8 @@
 - fmradio: `cdr::CdrReceiver` and `cdr::DraDecoder` (DRA and DRA+, mono core): transmission mode 1, spectrum mode 9, QPSK and LDPC 3/4 only.
 - fmradio: `hd::HdReceiver` and `hd::HdSound`: HD1 to HD4 of modes MP1, MP2, MP3 and MP11, titles and station information.
 - desperado-ffi: these services, with `on_digital` (a new method listeners must implement) and `set_digital_service`.
+- fmradio, dabradio: `--tui` shows a waterfall of the captured band, an image in Ghostty and Kitty, coloured half blocks in other terminals. A click in it changes the station or the DAB channel; a click also chooses a service in dabradio, a digital service in fmradio.
+- dabradio: `-c` for `--channel`. `desperado::waterfall` (feature `tui`) draws it in any ratatui dashboard.
 
 ## [0.6.0] - 2026-12-05
 
