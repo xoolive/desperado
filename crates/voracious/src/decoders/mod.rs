@@ -6,12 +6,13 @@
 //! ## Currently Implemented
 //! - [`vor`]: VOR (VHF Omnidirectional Range) decoder
 //! - [`ils_loc`]: ILS Localizer (LOC/LLZ) (Instrument Landing System lateral guidance) decoder
+//! - [`dme`]: DME (Distance Measuring Equipment), pulses of stations or aircraft
 //! - [`morse`]: Generic Morse code parsing (reusable for VOR, NDB, ILS, DME)
 //!
 //! ## Future Decoders
 //! - ILS Glide Slope (GS) decoder (vertical guidance)
-//! - DME (Distance Measuring Equipment) decoder
 
+pub mod dme;
 pub mod error;
 pub mod ils_loc;
 pub mod ils_processor;
@@ -20,6 +21,7 @@ pub mod morse;
 pub mod vor;
 
 // Re-export public types and functions for convenient access
+pub use dme::{DmeChannel, DmeFrame, DmeMode, DmeProcessor, DmeSide, DmeSignalQuality};
 pub use error::{Error, Result};
 pub use ils_loc::{
     ILS_AUDIO_RATE, ILS_MORSE_AUDIO_BPF_HIGH, ILS_MORSE_AUDIO_BPF_LOW, ILS_MORSE_AUDIO_BPF_ORDER,

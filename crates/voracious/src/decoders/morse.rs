@@ -95,6 +95,33 @@ pub fn decode_ils_ident(
     (ident, words, attempts)
 }
 
+/// Decode the ident of a DME from the envelope of its tone, which is near 1
+/// while it is keyed. Idents take up a few percent of the time, too few to
+/// find their level; between them, a TACAN's envelope is not near 0. The
+/// latest ident on which most thresholds agree is returned.
+pub(crate) fn decode_keyed_ident(env: &[f64], sample_rate: f64) -> Option<String> {
+    const FRACTIONS: [f64; 5] = [0.3, 0.4, 0.5, 0.6, 0.7];
+    let mut sorted = env.to_vec();
+    sorted.sort_unstable_by(f64::total_cmp);
+    let silence = *sorted.get(sorted.len() / 2)?;
+    let mut counts: HashMap<String, usize> = HashMap::new();
+    for fraction in FRACTIONS {
+        let threshold = silence + fraction * (0.95 - silence);
+        let mut bits: Vec<bool> = env.iter().map(|&x| x > threshold).collect();
+        suppress_short_runs(&mut bits, (sample_rate * 0.04).round().max(1.0) as usize);
+        let runs = run_lengths(&bits);
+        let on: Vec<usize> = runs.iter().filter(|r| r.0).map(|r| r.1).collect();
+        let dot = estimate_dot_len(&on).filter(|dot| (0.05..=0.25).contains(&(dot / sample_rate)));
+        if let Some(word) = dot.and_then(|dot| whole_words(&runs, dot).pop()) {
+            *counts.entry(word).or_insert(0) += 1;
+        }
+    }
+    counts
+        .into_iter()
+        .find(|&(_, n)| 2 * n > FRACTIONS.len())
+        .map(|(word, _)| word)
+}
+
 /// The words of 2 to 4 letters between two silences, in regular Morse.
 fn whole_words(runs: &[(bool, usize)], dot: f64) -> Vec<String> {
     // Silences between idents last seconds, those between letters 3 dots

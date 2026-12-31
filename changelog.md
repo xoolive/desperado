@@ -14,6 +14,7 @@
 - voracious: reception quality of ILS localizers (`signal_quality`: SNR of the 90 and 150 Hz tones, sum of the modulation depths, spread of the DDM, clipping, level) and a `valid` indicator.
 - voracious: `--audio` plays the ident of an ILS from a WAV file (`WavIlsLocalizerSource::set_audio_output`).
 - voracious: ILS localizers in the receiver, along with VORs (`VorReceiver::start_with_localizers`, `add_localizer`, `ReceiverEvent::Localizer`; `MultiVorSource::add_localizer`, `take_frames`), and in `voracious-ffi` from I/Q, SDRs and WAV files, with the playback of their ident (`IlsObservation`, `ReceiverListener::on_localizer`, `start_localizer`). Applications must implement `on_localizer`.
+- voracious: DME (`--dme 98Y` or `--dme 115.15M`, `--dme-side`; `DmeSource`, `DmeProcessor`, `DmeChannel`): reception quality, pairs per second and Morse ident of a station, with its sound (`--audio`), or pulses of the aircraft that interrogate it. X and Y channels.
 
 ### Changed
 

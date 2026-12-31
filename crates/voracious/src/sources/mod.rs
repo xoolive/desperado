@@ -40,5 +40,5 @@ pub mod iq;
 pub mod wav;
 
 // Re-export main types for public API
-pub use iq::{IlsLocalizerSource, VorSource};
+pub use iq::{DmeSource, IlsLocalizerSource, VorSource};
 pub use wav::{WavIlsLocalizerSource, WavVorSource};

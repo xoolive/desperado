@@ -299,6 +299,36 @@ impl MorseMonitor {
     }
 }
 
+/// The ident of a DME, made anew from the envelope of its tone: pulses are
+/// not a sound. Nothing is heard between the idents.
+#[derive(Default)]
+pub struct DmeTone {
+    previous: f64,
+    phase: f64,
+}
+
+impl DmeTone {
+    /// Renders values of the envelope as mono PCM at [`AUDIO_RATE`], see
+    /// [`DmeProcessor::push`](crate::decoders::DmeProcessor::push).
+    pub fn process(&mut self, envelope: &[f64]) -> Vec<f32> {
+        use crate::decoders::dme::{DME_ENVELOPE_RATE, DME_IDENT_TONE};
+        let count = (f64::from(AUDIO_RATE as u32) / DME_ENVELOPE_RATE) as usize;
+        let step = std::f64::consts::TAU * DME_IDENT_TONE / AUDIO_RATE as f64;
+        let mut output = Vec::with_capacity(envelope.len() * count);
+        for &value in envelope {
+            // Replies are regular by chance up to about one half
+            let gain = ((value - 0.5) / 0.25).clamp(0.0, 1.0);
+            for i in 0..count {
+                let gain = self.previous + (gain - self.previous) * i as f64 / count as f64;
+                output.push((0.2 * gain * self.phase.sin()) as f32);
+                self.phase = (self.phase + step) % std::f64::consts::TAU;
+            }
+            self.previous = gain;
+        }
+        output
+    }
+}
+
 /// Sound device guard and bounded mono playback queue.
 pub struct AudioOutput {
     /// Non-blocking sample sender, retained for existing callers.
@@ -357,7 +387,13 @@ impl AudioOutput {
             .as_mut()
             .expect("monitor initialized above")
             .process(samples);
-        for sample in rendered {
+        self.write(&rendered)
+    }
+
+    /// Queue samples at [`AUDIO_RATE`]: files wait for their consumption,
+    /// live sources drop what does not fit.
+    pub fn write(&mut self, samples: &[f32]) -> io::Result<()> {
+        for &sample in samples {
             if self.file_playback {
                 if let Err(e) = self.tx.send_timeout(sample, Duration::from_secs(2)) {
                     self.failed = true;
@@ -433,6 +469,24 @@ impl Drop for AudioOutput {
 mod tests {
     use super::*;
     use std::f64::consts::TAU;
+
+    #[test]
+    fn a_dme_ident_is_a_tone_between_silences() {
+        let mut envelope = vec![0.3; 50];
+        envelope.extend([0.9; 30]);
+        envelope.extend([0.3; 50]);
+        let mut whole = DmeTone::default();
+        let output = whole.process(&envelope);
+        assert_eq!(output.len(), 130 * AUDIO_RATE / 100);
+        let peak = |x: &[f32]| x.iter().fold(0.0_f32, |m, v| m.max(v.abs()));
+        assert_eq!(peak(&output[..50 * 480]), 0.0);
+        assert!((peak(&output[52 * 480..78 * 480]) - 0.2).abs() < 1e-3);
+        assert_eq!(peak(&output[82 * 480..]), 0.0);
+        // Same sound whatever the chunks
+        let mut parts = DmeTone::default();
+        let pieces: Vec<f32> = envelope.chunks(7).flat_map(|c| parts.process(c)).collect();
+        assert_eq!(pieces, output);
+    }
 
     #[test]
     fn faint_morse_is_audible_finite_and_limited() {

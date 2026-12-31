@@ -20,5 +20,5 @@ pub use desperado::IqFormat;
 pub use receiver::{
     DumpOptions, MultiVorSource, ReceiverConfig, ReceiverEvent, VorChannels, VorReceiver,
 };
-pub use sources::iq::{IlsLocalizerSource, VorSource};
+pub use sources::iq::{DmeSource, IlsLocalizerSource, VorSource};
 pub use sources::wav::{WavIlsLocalizerSource, WavVorSource};

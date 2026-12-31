@@ -88,13 +88,14 @@ Desperado serves as a core I/Q streaming and DSP library for the following proje
 - Example apps: `airspy_info`, `airspy_tune`, `airspy_rx`
 - Standalone (can be used without desperado/fmradio)
 
-**voracious** - VOR/ILS aviation navigation decoder
+**voracious** - VOR/ILS/DME aviation navigation decoder
 
 - VOR (VHF Omnidirectional Range) receiver and bearing calculation
 - ILS (Instrument Landing System) localizer decoder
+- DME: pulses and ident of a station, pulses of aircraft (no distance, no TACAN bearing)
 - Morse ident decoding
 - `VorReceiver`: several VORs from one I/Q stream, controlled while running
-- Glide slope and DME are not implemented
+- Glide slope is not implemented
 - Depends on: desperado (for I/Q sources)
 
 **desperado-ffi**, **voracious-ffi** - Swift bindings (UniFFI)
