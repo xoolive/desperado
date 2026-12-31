@@ -140,7 +140,7 @@ fn hd_sound(services: &mut BTreeMap<u8, HdSound>, packet: &HdPacket) -> Sound {
 
 /// The sound card, and where to send its samples.
 struct Player {
-    _device: Box<dyn BaseAudioOutputDevice>,
+    _device: OutputDevice,
     samples: channel::Sender<f32>,
 }
 
