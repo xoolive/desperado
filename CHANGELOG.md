@@ -1,5 +1,14 @@
 # Changelog
 
+## [Unreleased]
+
+### Added
+
+- fmradio: the digital services next to an FM station, China Digital Radio (CDR, GY/T 268) and HD Radio (NRSC-5-D, FM hybrid), whichever is found. With `--tui`, they are shown with what they play, and `D` chooses one. `--digital PREFIX` writes the sound of each to a file, and `--digital-play SERVICE` plays one. `DigitalCompanion` adds this to an FM receiver.
+- fmradio: `cdr::CdrReceiver` and `cdr::DraDecoder` (DRA and DRA+, mono core): transmission mode 1, spectrum mode 9, QPSK and LDPC 3/4 only.
+- fmradio: `hd::HdReceiver` and `hd::HdSound`: HD1 to HD4 of modes MP1, MP2, MP3 and MP11, titles and station information.
+- desperado-ffi: these services, with `on_digital` (a new method listeners must implement) and `set_digital_service`.
+
 ## [0.6.0] - 2026-12-05
 
 ### Added
