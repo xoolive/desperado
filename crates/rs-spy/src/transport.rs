@@ -130,6 +130,7 @@ pub struct AsyncReadControlHandle {
 enum AsyncReadControl {
     Tune(u32),
     SetGain(AirspyGainStages),
+    SetRfBias(bool),
 }
 
 impl AsyncReadHandle {
@@ -209,11 +210,20 @@ impl AsyncReadControlHandle {
             .send(AsyncReadControl::SetGain(stages))
             .map_err(|_| Error::StreamingError("async control channel closed".to_string()))
     }
+
+    /// Turn the RF bias (Bias-T) on or off while streaming; see
+    /// [`Airspy::set_rf_bias`].
+    pub fn set_rf_bias(&self, enabled: bool) -> Result<()> {
+        self.ctrl_tx
+            .send(AsyncReadControl::SetRfBias(enabled))
+            .map_err(|_| Error::StreamingError("async control channel closed".to_string()))
+    }
 }
 
 // GPIO port/pin for Bias-T (RF bias) - GPIO_PORT1, GPIO_PIN13
 const GPIO_PORT1: u8 = 1;
 const GPIO_PIN13: u8 = 13;
+const RF_BIAS_PORT_PIN: u16 = ((GPIO_PORT1 as u16) << 5) | (GPIO_PIN13 as u16);
 
 // Gain lookup tables from libairspy for linearity and sensitivity presets
 // Index 0 = gain level 21 (max), Index 21 = gain level 0 (min)
@@ -248,6 +258,19 @@ pub struct Airspy {
     /// Keep the nusb::Device alive so the interface remains valid.
     #[allow(dead_code)]
     usb_device: nusb::Device,
+    /// Whether this handle turned the RF bias on, to turn it off when closed.
+    rf_bias_on: AtomicBool,
+}
+
+impl Drop for Airspy {
+    /// The device keeps its RF bias once closed: do not leave the antenna powered.
+    fn drop(&mut self) {
+        if self.rf_bias_on.load(Ordering::Relaxed)
+            && let Err(e) = self.set_rf_bias(false)
+        {
+            tracing::warn!("Could not turn the RF bias off: {e}");
+        }
+    }
 }
 
 impl Airspy {
@@ -320,7 +343,11 @@ impl Airspy {
             .wait()
             .map_err(Error::ClaimFailed)?;
 
-        Ok(Airspy { iface, usb_device })
+        Ok(Airspy {
+            iface,
+            usb_device,
+            rf_bias_on: AtomicBool::new(false),
+        })
     }
 
     /// Get the firmware version string.
@@ -776,23 +803,42 @@ impl Airspy {
 
     /// Enable or disable RF bias (Bias-T).
     ///
+    /// The device would keep it on after the program ends: it is turned off when
+    /// this handle, or the reader made from it, is dropped. A program that is
+    /// killed leaves it on, until the next `set_rf_bias(false)` or unplugging.
+    ///
     /// # Warning
     ///
     /// Enabling Bias-T puts DC voltage on the antenna connector.
     /// Only use with devices that require DC power (like some LNAs or active antennas).
     pub fn set_rf_bias(&self, enabled: bool) -> Result<()> {
-        let value = if enabled { 1u8 } else { 0u8 };
-        let port_pin = ((GPIO_PORT1 as u16) << 5) | (GPIO_PIN13 as u16);
-
+        if enabled {
+            // Before the request, which may take effect and yet fail
+            self.rf_bias_on.store(true, Ordering::Relaxed);
+        }
         self.control_out(
             AirspyCommand::GpioWrite.as_u8(),
-            value as u16,
-            port_pin,
+            u16::from(enabled),
+            RF_BIAS_PORT_PIN,
             &[],
         )?;
+        if !enabled {
+            self.rf_bias_on.store(false, Ordering::Relaxed);
+        }
 
         tracing::debug!("Set RF bias (Bias-T) to {}", enabled);
         Ok(())
+    }
+
+    /// Whether the RF bias (Bias-T) is on, as read from the device.
+    pub fn rf_bias(&self) -> Result<bool> {
+        let data = self.control_in(AirspyCommand::GpioRead.as_u8(), 0, RF_BIAS_PORT_PIN, 1)?;
+        match data.first() {
+            Some(level) => Ok(*level != 0),
+            None => Err(Error::InvalidResponse(
+                "GPIO read response empty".to_string(),
+            )),
+        }
     }
 
     /// Enable or disable sample packing.
@@ -940,7 +986,7 @@ impl Airspy {
     /// Architecture:
     /// ```text
     ///   streaming thread (nusb endpoint queue)  ──sync_channel──▶  consumer
-    ///     └── control commands via mpsc channel   (tune / set_gain)
+    ///     └── control commands via mpsc channel   (tune / set_gain / set_rf_bias)
     /// ```
     ///
     /// Returns an `AsyncReadHandle` for receiving data and sending control commands.
@@ -1134,6 +1180,11 @@ fn streaming_thread(
                 AsyncReadControl::SetGain(stages) => {
                     if let Err(e) = apply_gain_stages(&dev, stages) {
                         tracing::warn!("Airspy set gain failed: {}", e);
+                    }
+                }
+                AsyncReadControl::SetRfBias(enabled) => {
+                    if let Err(e) = dev.set_rf_bias(enabled) {
+                        tracing::warn!("Airspy set RF bias failed: {}", e);
                     }
                 }
             }

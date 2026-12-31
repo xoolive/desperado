@@ -385,6 +385,12 @@ impl Receiver {
         self.with(|r| r.set_gain(gain.into()))
     }
 
+    /// RTL-SDR and Airspy only: power on the antenna connector, for an LNA,
+    /// without interrupting the samples. Off when the receiver stops.
+    pub fn set_bias_tee(&self, on: bool) -> Result<(), VoraciousError> {
+        self.with(|r| r.set_bias_tee(on))
+    }
+
     /// Devices only; the VORs keep decoding at their new offsets.
     pub fn tune(&self, center_mhz: f64) -> Result<(), VoraciousError> {
         self.with(|r| r.tune(center_mhz))

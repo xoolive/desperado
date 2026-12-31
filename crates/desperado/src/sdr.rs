@@ -214,6 +214,21 @@ pub struct FilePath {
     pub file: String,
 }
 
+/// A device URI with its `bias_tee` option set to this, replacing any given: for
+/// a receiver that reopens its device after the bias tee was changed.
+pub fn with_bias_tee(uri: &str, on: bool) -> String {
+    let (base, query) = uri.split_once('?').unwrap_or((uri, ""));
+    let mut params: Vec<&str> = query
+        .split('&')
+        .filter(|p| {
+            let key = p.split('=').next().unwrap_or("");
+            !p.is_empty() && !matches!(key, "bias_tee" | "bias-tee")
+        })
+        .collect();
+    params.push(if on { "bias_tee=1" } else { "bias_tee=0" });
+    format!("{base}?{}", params.join("&"))
+}
+
 /// Parse an Airspy serial number from decimal or `0x` hexadecimal notation.
 pub fn parse_airspy_serial(serial: &str) -> Result<u64, String> {
     if let Some(hex) = serial
@@ -283,6 +298,15 @@ mod tests {
         assert!(is_device_uri("soapy://driver=rtlsdr"));
         assert!(is_device_uri("pluto://ip:192.168.2.1"));
         assert!(!is_device_uri("capture.cu8"));
+    }
+
+    #[test]
+    fn bias_tee_replaces_the_one_of_the_uri() {
+        assert_eq!(with_bias_tee("airspy://0", true), "airspy://0?bias_tee=1");
+        assert_eq!(
+            with_bias_tee("rtlsdr://?serial=1&bias-tee=true&gain=20&bias_tee=1", false),
+            "rtlsdr://?serial=1&gain=20&bias_tee=0"
+        );
     }
 
     #[test]

@@ -27,7 +27,7 @@
 //!
 //! ## SoapySDR
 //! ```bash
-//! fmradio 'soapy://?driver=hackrf' -c 105.1M
+//! fmradio 'soapy://driver=hackrf' -c 105.1M
 //! ```
 //!
 //! ## IQ File Playback

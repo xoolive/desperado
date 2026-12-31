@@ -20,6 +20,13 @@
 //!
 //! This provides proper I/Q samples without requiring frequency offset compensation.
 //!
+//! A signal at the full scale of the ADC has an amplitude of 1. The filter may
+//! take the I channel of a clipped signal above it: conversions to integers must
+//! saturate.
+//!
+//! With strong signals and a high gain, the tuner saturates before the ADC: samples
+//! were then seen to stop at about 0.75, below the threshold of the clipping ratio.
+//!
 //! # Example
 //!
 //! ```no_run
@@ -413,13 +420,16 @@ pub struct AirspySdrReader {
 /// Convert raw Airspy USB bytes to f32 samples.
 ///
 /// Airspy hardware stores 12-bit ADC values in the lower 12 bits of each 16-bit word
-/// (upper 4 bits are always zero). The correct formula matches libairspy's
-/// `convert_samples_float`: `(raw - 2048) * (1/2048)`.
+/// (upper 4 bits are always zero).
+///
+/// They come out in ±2, twice what libairspy's `convert_samples_float` gives:
+/// a real signal has half its amplitude in the band that `IqConverter` keeps, so
+/// that a full-scale one is then at ±1, as with the other devices.
 fn convert_airspy_real_to_f32(bytes: &[u8], out: &mut [f32]) -> usize {
     let num_samples = bytes.len() / 2;
     for (i, chunk) in bytes.as_chunks::<2>().0.iter().enumerate() {
         let raw = u16::from_le_bytes([chunk[0], chunk[1]]);
-        out[i] = (raw as f32 - 2048.0) / 2048.0;
+        out[i] = (raw as f32 - 2048.0) / 1024.0;
     }
     num_samples
 }
@@ -581,6 +591,8 @@ pub enum AirspyMessage {
     Frequency(u32),
     /// Change gain configuration
     Gain(Gain),
+    /// Turn the bias tee on or off
+    BiasTee(bool),
 }
 
 /// Convert a `Gain` to raw `AirspyGainStages` for the control channel.
@@ -861,6 +873,10 @@ impl AsyncAirspySdrReader {
                     error::Error::device(format!("Airspy async set_gain failed: {}", e))
                 })
             }
+            AirspyMessage::BiasTee(on) => self
+                .ctrl
+                .set_rf_bias(on)
+                .map_err(|e| error::Error::device(format!("Airspy async bias tee failed: {e}"))),
         }
     }
 }
@@ -920,6 +936,44 @@ mod tests {
         let config =
             AirspyConfig::new_with_serial(0x35AC63DC2D8C7A4F, 100_000_000, 6_000_000, Gain::Auto);
         assert_eq!(config.device, DeviceSelector::Serial(0x35AC63DC2D8C7A4F));
+    }
+
+    /// I/Q of a real tone near Fs/4, of this amplitude at the ADC (1: full scale).
+    fn tone(amplitude: f32) -> Vec<Complex<f32>> {
+        let bytes: Vec<u8> = (0..20_000)
+            .flat_map(|n| {
+                let phase = 2.0 * std::f32::consts::PI * ((n as f32 * 0.27) % 1.0);
+                let raw = 2048.0 + 2047.0 * amplitude * phase.cos();
+                (raw.round().clamp(0.0, 4095.0) as u16).to_le_bytes()
+            })
+            .collect();
+        let mut reals = vec![0.0; bytes.len() / 2];
+        let n = convert_airspy_real_to_f32(&bytes, &mut reals);
+        let mut samples = IqConverter::new().process_to_complex(&mut reals[..n]);
+        samples.drain(..1_000); // the filters settle
+        samples
+    }
+
+    #[test]
+    fn full_scale_is_one() {
+        for amplitude in [1.0, 0.25] {
+            for sample in tone(amplitude) {
+                assert!((sample.norm() - amplitude).abs() < 0.02, "{sample}");
+            }
+        }
+    }
+
+    #[test]
+    fn clipping_is_detected() {
+        let clipped = |amplitude| {
+            let samples = tone(amplitude);
+            crate::metrics::RfMetricsCalculator::with_config(samples.len() as f64, 1.0, 1.0, 0.98)
+                .push_chunk(&samples, 0.0)
+                .expect("a full window")
+                .clipping_ratio
+        };
+        assert_eq!(clipped(0.9), 0.0);
+        assert!(clipped(1.5) > 0.1);
     }
 
     #[test]
