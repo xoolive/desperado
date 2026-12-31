@@ -1,6 +1,6 @@
 [package]
 name = "desperado-ffi"
-description = "Swift (UniFFI) bindings for desperado: a radio session (file or SDR, spectrum, I/Q recording) and its decoders (FM, DAB)"
+description = "Swift (UniFFI) bindings for desperado: a radio session (file or SDR, spectrum, I/Q recording) and its decoders (FM, CDR, DAB)"
 publish = false
 version.workspace = true
 edition.workspace = true

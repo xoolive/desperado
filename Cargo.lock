@@ -1332,6 +1332,7 @@ dependencies = [
  "num-complex",
  "ratatui",
  "rubato",
+ "rustfft",
  "serde",
  "serde_json",
  "tinyaudio",

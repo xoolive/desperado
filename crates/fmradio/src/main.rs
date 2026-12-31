@@ -34,13 +34,21 @@
 //! ```bash
 //! fmradio samples.iq -c 105.1M --format cu8
 //! ```
+//!
+//! ## China Digital Radio (compressed audio of each service)
+//! ```bash
+//! fmradio gqrx_20260728_230507_106100000_1024000_fc.raw.zst --cdr out
+//! ```
 
 use crossbeam::channel;
 use desperado::wav::{WavFormat, WavWriter};
+use fmradio::cdr::{CdrCompanion, CdrReceiver, CdrReception, CdrSound, CdrUnit};
 use fmradio::{FmReceiver, RdsInfo};
 use futures::StreamExt;
 use ratatui::style::{Color, Modifier, Style};
-use std::io::{Write, stderr};
+use std::collections::{BTreeMap, btree_map::Entry};
+use std::fs::File;
+use std::io::{BufWriter, Write, stderr};
 use std::str::FromStr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
@@ -131,6 +139,15 @@ struct Args {
     /// Write demodulated audio to a 48 kHz 16-bit WAV file.
     #[arg(long)]
     wav: Option<std::path::PathBuf>,
+
+    /// Receive China Digital Radio (CDR) instead of FM: write the sound of
+    /// each service to PREFIX-<service>.wav, and as received (DRA) to .dra.
+    #[arg(long, value_name = "PREFIX", conflicts_with_all = ["afc", "mono", "tui", "raw_out", "resample_out", "wav"])]
+    cdr: Option<String>,
+
+    /// Play this CDR service (for example 701) as it is received.
+    #[arg(long, value_name = "SERVICE", requires = "cdr")]
+    cdr_play: Option<u16>,
 }
 
 impl Args {
@@ -265,6 +282,9 @@ struct TuiState {
     rds_valid_blocks: u64,
     rds_groups: u64,
     rds_ct: String,
+    /// The digital services next to the station (CDR), and the one chosen.
+    cdr: Option<CdrReception>,
+    cdr_service: Option<u16>,
     /// None = auto gain, Some(db) = manual gain in dB
     gain: Option<f64>,
 }
@@ -296,7 +316,7 @@ fn spawn_inline_tui(
         let mut terminal = match Terminal::with_options(
             backend,
             TerminalOptions {
-                viewport: Viewport::Inline(16),
+                viewport: Viewport::Inline(17),
             },
         ) {
             Ok(t) => t,
@@ -322,8 +342,11 @@ fn spawn_inline_tui(
                 );
                 let _ = terminal.draw(|f| {
                     let area = f.area();
+                    // One line more when the station has digital services.
+                    let height = 15 + u16::from(s.cdr.is_some());
                     let chunks =
-                        Layout::vertical([Constraint::Min(5), Constraint::Length(1)]).split(area);
+                        Layout::vertical([Constraint::Length(height), Constraint::Length(1)])
+                            .split(area);
 
                     let body = chunks[0];
                     let footer = chunks[1];
@@ -353,7 +376,7 @@ fn spawn_inline_tui(
                         None => "auto".to_string(),
                         Some(db) => format!("{:.1} dB", db),
                     };
-                    let lines = vec![
+                    let mut lines = vec![
                         Line::from(Span::styled(
                             format!(" Source: {}", src),
                             Style::default().add_modifier(Modifier::DIM),
@@ -398,6 +421,10 @@ fn spawn_inline_tui(
                         )),
                         Line::from(format!(" RDS Groups: {}", s.rds_groups)),
                     ];
+                    if let Some(cdr) = &s.cdr {
+                        // Below the RDS, above the second rule.
+                        lines.insert(8, cdr_line(cdr, s.cdr_service));
+                    }
                     let p = Paragraph::new(lines).block(
                         Block::default()
                             .title(title)
@@ -406,13 +433,19 @@ fn spawn_inline_tui(
                     );
                     f.render_widget(p, stats_area);
 
-                    let controls = if can_hard_retune {
-                        "(Esc/Q) quit | (←/→) 100kHz | (↑/↓) 1MHz | (S) stereo | (+/-) gain"
-                    } else {
-                        "(Esc/Q) quit | (S) stereo"
-                    };
+                    let mut controls = vec!["(Esc/Q) quit"];
+                    if can_hard_retune {
+                        controls.extend(["(←/→) 100kHz", "(↑/↓) 1MHz"]);
+                    }
+                    controls.push("(S) stereo");
+                    if s.cdr.is_some() {
+                        controls.push("(C) CDR");
+                    }
+                    if can_hard_retune {
+                        controls.push("(+/-) gain");
+                    }
                     let footer_widget = Paragraph::new(Line::from(Span::styled(
-                        controls,
+                        controls.join(" | "),
                         Style::default().add_modifier(Modifier::DIM),
                     )))
                     .centered();
@@ -434,6 +467,11 @@ fn spawn_inline_tui(
                         KeyCode::Char('s') | KeyCode::Char('S') => {
                             let now = stereo_enabled.load(Ordering::Relaxed);
                             stereo_enabled.store(!now, Ordering::Relaxed);
+                        }
+                        KeyCode::Char('c') | KeyCode::Char('C') => {
+                            if let Ok(mut s) = state.lock() {
+                                s.cdr_service = next_service(s.cdr.as_ref(), s.cdr_service);
+                            }
                         }
                         KeyCode::Char('+') if can_hard_retune => {
                             if let Ok(mut s) = state.lock() {
@@ -510,6 +548,41 @@ fn spawn_inline_tui(
     })
 }
 
+/// The digital services next to the station: the one chosen reversed, and why
+/// it is not heard.
+fn cdr_line(cdr: &CdrReception, chosen: Option<u16>) -> Line<'static> {
+    let mut spans = vec![Span::raw(" CDR: ")];
+    for service in std::iter::once(None).chain(cdr.services.iter().copied().map(Some)) {
+        let name = service.map_or_else(|| "FM".to_string(), |id| id.to_string());
+        let style = if service == chosen {
+            Style::default().add_modifier(Modifier::REVERSED)
+        } else {
+            Style::default()
+        };
+        spans.push(Span::styled(format!(" {name} "), style));
+    }
+    spans.push(Span::raw(format!("  MER {:.1} dB", cdr.mer_db)));
+    if cdr.is_too_weak() {
+        spans.push(Span::styled(
+            "  too weak to be heard",
+            Style::default().fg(Color::Yellow),
+        ));
+    } else if chosen != cdr.playing {
+        spans.push(Span::raw("  waiting…"));
+    }
+    Line::from(spans)
+}
+
+/// FM, then each digital service, then FM again.
+fn next_service(cdr: Option<&CdrReception>, chosen: Option<u16>) -> Option<u16> {
+    let services = &cdr?.services;
+    let Some(chosen) = chosen else {
+        return services.first().copied();
+    };
+    let rank = services.iter().position(|&service| service == chosen)?;
+    services.get(rank + 1).copied()
+}
+
 fn one_line(input: &str, max_len: usize) -> String {
     let mut s = input.replace(['\n', '\r', '\t'], " ");
     if s.len() > max_len {
@@ -578,6 +651,16 @@ async fn main() -> desperado::Result<()> {
     )
     .await?;
 
+    if let Some(prefix) = &args.cdr {
+        let result = run_cdr(&mut iq_source, &args, prefix).await;
+        if is_device_uri(&args.source)
+            && let Err(error) = iq_source.stop().await
+        {
+            warn!(%error, "Unable to stop IQ source cleanly");
+        }
+        return result;
+    }
+
     let initial_stereo = !args.mono;
     let stereo_enabled = Arc::new(AtomicBool::new(initial_stereo));
     let (adjust_tx, mut adjust_rx) = tokio::sync::mpsc::unbounded_channel::<RtlSdrMessage>();
@@ -603,6 +686,7 @@ async fn main() -> desperado::Result<()> {
         AUDIO_RATE * 2 // 2 seconds for live sources
     };
     let (tx, rx) = channel::bounded::<f32>(buffer_size);
+    let queue = rx.clone();
 
     let _device = if !args.no_audio {
         let config = OutputDeviceParameters {
@@ -639,6 +723,8 @@ async fn main() -> desperado::Result<()> {
         rds_valid_blocks: 0,
         rds_groups: 0,
         rds_ct: String::new(),
+        cdr: None,
+        cdr_service: None,
         gain: effective_gain,
     }));
     let app_running = Arc::new(AtomicBool::new(true));
@@ -692,6 +778,7 @@ async fn main() -> desperado::Result<()> {
         &mut fm,
         channels,
         tx.clone(),
+        &queue,
         wav_writer.as_mut(),
         args.tui.then(|| tui_state.clone()),
         stereo_enabled.clone(),
@@ -878,6 +965,7 @@ async fn run(
     fm: &mut FmReceiver,
     channels: usize,
     tx: channel::Sender<f32>,
+    queue: &channel::Receiver<f32>,
     mut wav_writer: Option<&mut WavWriter>,
     tui_state: Option<Arc<Mutex<TuiState>>>,
     stereo_enabled: Arc<AtomicBool>,
@@ -890,6 +978,20 @@ async fn run(
     let mut raw_out = args
         .raw_out
         .then(|| RawOut::new(fm.mpx_rate(), args.resample_out));
+
+    // The digital services of the station, on the dashboard only.
+    let companion = |station_hz: u32| {
+        let tuning_hz = tuning_freq_from_center(station_hz, args.offset_freq_hz());
+        CdrCompanion::new(
+            args.sample_rate_hz(),
+            f64::from(tuning_hz),
+            f64::from(station_hz),
+        )
+    };
+    let mut cdr = tui_state
+        .is_some()
+        .then(|| companion(*current_center_hz))
+        .flatten();
 
     while let Some(chunk) = next_while_running(iq_source, &running).await {
         if !running.load(Ordering::Relaxed) {
@@ -914,6 +1016,9 @@ async fn run(
                             {
                                 s.center_freq_hz = desired_center;
                                 s.show_rds(&RdsInfo::default());
+                                s.cdr = None;
+                                s.cdr_service = None;
+                                cdr = companion(desired_center);
                             }
                             // Samples still in flight from the previous frequency.
                             settle_drop_chunks = 12;
@@ -940,7 +1045,26 @@ async fn run(
         }
 
         fm.stereo_enabled = stereo_enabled.load(Ordering::Relaxed);
-        let out = fm.process(&chunk);
+        let mut out = fm.process(&chunk);
+        if let (Some(cdr), Some(state)) = (cdr.as_mut(), &tui_state) {
+            let chosen = state.lock().ok().and_then(|s| s.cdr_service);
+            if chosen != cdr.service() {
+                cdr.select_service(chosen);
+                // Heard now, not after the seconds already waiting.
+                while queue.try_recv().is_ok() {}
+            }
+            let digital = cdr.process(&chunk);
+            if let Some(audio) = digital.audio {
+                out.audio = audio;
+            }
+            if let Ok(mut s) = state.lock() {
+                if digital.absent {
+                    s.cdr = None;
+                } else if let Some(reception) = cdr.reception() {
+                    s.cdr = Some(reception);
+                }
+            }
+        }
         if let Some(state) = &tui_state
             && let Ok(mut s) = state.lock()
         {
@@ -1001,6 +1125,193 @@ async fn run(
         "RDS decode summary"
     );
 
+    Ok(())
+}
+
+/// The files of a CDR service, `<path>.dra` and `<path>.wav`.
+struct CdrFiles {
+    path: String,
+    dra: BufWriter<File>,
+    /// Created with the first sound, which gives its rate.
+    wav: Option<WavWriter>,
+    sound: CdrSound,
+}
+
+impl CdrFiles {
+    fn create(path: String) -> std::io::Result<Self> {
+        Ok(Self {
+            dra: BufWriter::new(File::create(format!("{path}.dra"))?),
+            path,
+            wav: None,
+            sound: CdrSound::new(),
+        })
+    }
+
+    /// Writes a unit, and returns its sound (with that of the units lost since
+    /// the last one, so that the time is kept).
+    fn write(&mut self, unit: &CdrUnit) -> std::io::Result<Vec<f32>> {
+        self.dra.write_all(&unit.data)?;
+        let (sound, error) = self.sound.decode(unit);
+        if let Some(error) = error {
+            warn!("CDR {}: {error}", self.path);
+        }
+        let samples = sound.into_flattened();
+        if self.wav.is_none()
+            && let Some(rate) = self.sound.sample_rate()
+        {
+            let path = format!("{}.wav", self.path);
+            self.wav = Some(WavWriter::create(path, rate, 2, WavFormat::Pcm16)?);
+        }
+        if let Some(wav) = &mut self.wav {
+            wav.write(&samples)?;
+        }
+        Ok(samples)
+    }
+
+    fn finish(mut self) -> std::io::Result<()> {
+        self.dra.flush()?;
+        let info = self.sound.info();
+        println!(
+            "{}.dra, .wav: {} units, {} decoded, {} with DRA+",
+            self.path, info.units, info.cores_valid, info.extensions_valid
+        );
+        self.wav.map_or(Ok(()), WavWriter::finish)
+    }
+}
+
+/// The sound card for a CDR service, and where to send its samples.
+fn cdr_player() -> std::io::Result<(Box<dyn BaseAudioOutputDevice>, channel::Sender<f32>)> {
+    let (tx, rx) = channel::bounded::<f32>(AUDIO_RATE * 2 * 4);
+    // Units come by frames of 640 ms: start one frame late.
+    for _ in 0..AUDIO_RATE * 2 * 2 / 3 {
+        let _ = tx.try_send(0.0);
+    }
+    let config = OutputDeviceParameters {
+        channels_count: 2,
+        sample_rate: AUDIO_RATE,
+        channel_sample_count: 1024,
+    };
+    let device = run_output_device(config, move |data| {
+        for sample in data.iter_mut() {
+            *sample = rx.try_recv().unwrap_or(0.0);
+        }
+    })
+    .map_err(|e| std::io::Error::other(e.to_string()))?;
+    Ok((device, tx))
+}
+
+/// `--cdr`: the sound of each service to its own files, and one of them to
+/// the sound card, until the end of the recording or Ctrl-C, then a summary.
+async fn run_cdr(
+    iq_source: &mut IqAsyncSource,
+    args: &Args,
+    prefix: &str,
+) -> desperado::Result<()> {
+    let station_hz = args.center_freq_hz();
+    let tuning_hz = tuning_freq_from_center(station_hz, args.offset_freq_hz());
+    let mut receiver = CdrReceiver::new(
+        args.sample_rate_hz(),
+        f64::from(tuning_hz),
+        f64::from(station_hz),
+    )
+    .map_err(std::io::Error::other)?;
+    let running = Arc::new(AtomicBool::new(true));
+    let stop = running.clone();
+    tokio::spawn(async move {
+        if tokio::signal::ctrl_c().await.is_ok() {
+            stop.store(false, Ordering::Relaxed);
+        }
+    });
+
+    let player = args.cdr_play.map(|_| cdr_player()).transpose()?;
+    let live = is_device_uri(&args.source);
+    let mut files = BTreeMap::new();
+    let mut save = |units: Vec<CdrUnit>| -> std::io::Result<()> {
+        for unit in units {
+            // Until its identifier is known, a service goes by its rank.
+            let name = unit
+                .service_id
+                .map_or_else(|| format!("rank{}", unit.service), |id| id.to_string());
+            let service = match files.entry(name) {
+                Entry::Occupied(entry) => entry.into_mut(),
+                Entry::Vacant(entry) => {
+                    let path = format!("{prefix}-{}", entry.key());
+                    info!("CDR service {}: writing {path}.wav", entry.key());
+                    entry.insert(CdrFiles::create(path)?)
+                }
+            };
+            let samples = service.write(&unit)?;
+            if let Some((_, tx)) = &player
+                && args.cdr_play == unit.service_id
+            {
+                for sample in samples {
+                    // A recording is read at the pace of the sound card.
+                    let _ = if live {
+                        tx.try_send(sample).is_ok()
+                    } else {
+                        tx.send(sample).is_ok()
+                    };
+                }
+            }
+        }
+        Ok(())
+    };
+    while let Some(chunk) = next_while_running(iq_source, &running).await {
+        let chunk = chunk.map_err(|e| std::io::Error::other(format!("{e}")))?;
+        save(receiver.process(&chunk))?;
+    }
+    save(receiver.finish())?;
+
+    let info = receiver.info();
+    if info.subframes == 0 {
+        println!("No CDR signal");
+        return Ok(());
+    }
+    println!(
+        "CDR: offset {:+.0} Hz, MER {:.1} dB, system information {}/{}",
+        info.offset_hz, info.mer_db, info.subframes_valid, info.subframes
+    );
+    if let Some(configuration) = info.configuration.filter(|c| !c.is_supported()) {
+        println!("Unsupported configuration: {configuration:?}");
+    }
+    println!(
+        "Frames {}, service descriptions {}, multiplexes {}, LDPC codewords {}/{}",
+        info.frames,
+        info.descriptions_valid,
+        info.multiplexes_valid,
+        info.codewords_valid,
+        info.codewords
+    );
+    if let Some(network) = &info.network {
+        let frequencies: Vec<String> = network
+            .frequencies_hz
+            .iter()
+            .map(|&f| format!("{} MHz", f as f64 / 1e6))
+            .collect();
+        println!(
+            "Network: {:?}, {}, {}",
+            network.name,
+            network.country,
+            frequencies.join(", ")
+        );
+    }
+    println!("Services: {:?}", info.services);
+    if info.guide_or_data {
+        println!("A service guide or data is present (not decoded)");
+    }
+    if let Some(service) = args.cdr_play
+        && !info.services.contains(&service)
+    {
+        println!("No service {service} to play");
+    }
+    for service in files.into_values() {
+        service.finish()?;
+    }
+    if let Some((_, tx)) = &player {
+        while !live && !tx.is_empty() && running.load(Ordering::Relaxed) {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    }
     Ok(())
 }
 
@@ -1140,6 +1451,27 @@ mod tests {
 
     use super::*;
 
+    #[test]
+    fn the_cdr_key_goes_round_the_services() {
+        let cdr = CdrReception {
+            services: vec![701, 703],
+            mer_db: 14.0,
+            audio: Some(1.0),
+            playing: None,
+        };
+        let next = |chosen| next_service(Some(&cdr), chosen);
+        assert_eq!(next(None), Some(701));
+        assert_eq!(next(Some(701)), Some(703));
+        assert_eq!(next(Some(703)), None);
+        assert_eq!(next(Some(9)), None);
+        assert_eq!(next_service(None, Some(701)), None);
+        let text = |line: Line| -> String { line.spans.iter().map(|s| &*s.content).collect() };
+        assert_eq!(
+            text(cdr_line(&cdr, Some(703))),
+            " CDR:  FM  701  703   MER 14.0 dB  waiting…"
+        );
+    }
+
     fn file_args(source: &str) -> Args {
         Args {
             source: source.to_string(),
@@ -1156,6 +1488,8 @@ mod tests {
             raw_out: false,
             resample_out: None,
             wav: None,
+            cdr: None,
+            cdr_play: None,
         }
     }
 
