@@ -194,6 +194,8 @@ pub struct WaterfallView {
     remote: bool,
     shown: Option<Image>,
     pending: Option<(Image, Vec<[u8; 3]>, usize)>,
+    /// Where the band is, its centre and its width, Hz.
+    drawn: Option<(Rect, f64, f64)>,
 }
 
 /// An image on the screen. Two take turns: the new one covers the old one
@@ -222,6 +224,7 @@ impl WaterfallView {
             remote: std::env::var_os("SSH_CONNECTION").is_some(),
             shown: None,
             pending: None,
+            drawn: None,
         }
     }
 
@@ -236,6 +239,7 @@ impl WaterfallView {
         label: &str,
     ) {
         self.pending = None;
+        self.drawn = None;
         let area = area.intersection(frame.area());
         if area.height < FEWEST_ROWS || area.width < 20 || waterfall.lines.is_empty() {
             return;
@@ -243,6 +247,7 @@ impl WaterfallView {
         let [band, scale] =
             Layout::vertical([Constraint::Fill(1), Constraint::Length(1)]).areas(area);
         render_scale(frame, scale, waterfall, mark_hz, label);
+        self.drawn = Some((area, waterfall.center_hz, f64::from(waterfall.sample_rate)));
         let (width, height) = (usize::from(band.width), usize::from(band.height));
         if self.images {
             let pause = Duration::from_millis(if self.remote { 500 } else { 100 });
@@ -292,6 +297,18 @@ impl WaterfallView {
                     .set_bg(color(lower));
             }
         }
+    }
+
+    /// The frequency, Hz, at a cell of the terminal, for a click; None outside
+    /// the waterfall.
+    #[must_use]
+    pub fn frequency_at(&self, column: u16, row: u16) -> Option<f64> {
+        let (area, center_hz, width_hz) = self.drawn?;
+        if !area.contains((column, row).into()) {
+            return None;
+        }
+        let place = (f64::from(column - area.x) + 0.5) / f64::from(area.width);
+        Some(center_hz + (place - 0.5) * width_hz)
     }
 
     /// Sends the image of the frame just drawn, if any.
@@ -431,6 +448,7 @@ mod tests {
             remote: false,
             shown: None,
             pending: None,
+            drawn: None,
         }
     }
 
@@ -470,6 +488,10 @@ mod tests {
             assert!(scale.starts_with("99.488") && scale.ends_with("100.512"));
             // It would touch the mark's.
             assert!(scale.contains("▲ 99.8") && scale.contains("100.000 MHz"));
+            // The tone is found where it shows.
+            let tone = view.frequency_at(48, 0).unwrap();
+            assert!((tone - 100.256e6).abs() <= 8e3, "{tone}");
+            assert!(view.frequency_at(48, 11).is_none());
             // Nothing is sent beside the frame.
             let mut sent = Vec::new();
             view.flush(&mut sent).unwrap();

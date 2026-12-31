@@ -38,7 +38,11 @@ use dabradio::{DabReceiver, Ensemble, constants, fic};
 
 use clap::Parser;
 use crossbeam_channel as channel;
-use crossterm::event::{self, Event, KeyCode, KeyEventKind};
+use crossterm::event::{
+    self, DisableMouseCapture, EnableMouseCapture, Event, KeyCode, KeyEventKind, MouseButton,
+    MouseEventKind,
+};
+use crossterm::execute;
 use crossterm::terminal::{disable_raw_mode, enable_raw_mode};
 use desperado::DeviceConfig;
 use desperado::Gain;
@@ -123,6 +127,21 @@ impl IqChunkSource {
         }
     }
 
+    /// Tune live SDR sources, the samples waiting dropped. No-op for
+    /// file/stdin sources.
+    fn tune(&mut self, center_freq: u32) -> desperado::error::Result<()> {
+        match self {
+            Self::Sync(_) => Ok(()),
+            Self::Async {
+                source, pending, ..
+            } => {
+                source.tune(center_freq)?;
+                pending.clear();
+                Ok(())
+            }
+        }
+    }
+
     /// Adjust tuner gain on live SDR sources. No-op for file/stdin sources.
     fn set_gain(&self, gain: Gain) -> desperado::error::Result<()> {
         match self {
@@ -201,6 +220,7 @@ struct TuiState {
     // Gain
     gain: Option<f64>,                // current gain in dB; None = auto/unknown
     gain_change_request: Option<f64>, // written by TUI thread, consumed by main loop
+    channel_request: Option<(&'static str, u32)>, // likewise: another channel
 }
 
 impl TuiState {
@@ -210,6 +230,32 @@ impl TuiState {
         // service switch during terminal I/O must remain pending for next time.
         self.clear_mot_image = false;
         snapshot
+    }
+
+    fn request_channel(&mut self, (name, hz): (&'static str, u32)) {
+        if hz != self.center_freq_hz {
+            self.channel_request = Some((name, hz));
+            // Playback does not hold the main loop.
+            self.service_switch_pending.store(true, Ordering::Relaxed);
+        }
+    }
+
+    /// On another channel: nothing known yet of its ensemble.
+    fn show_channel(&mut self, (name, hz): (&str, u32)) {
+        self.service_switch_pending.store(false, Ordering::Relaxed);
+        *self = Self {
+            channel: name.to_string(),
+            center_freq_hz: hz,
+            input_rate_hz: self.input_rate_hz,
+            output_rate_hz: self.output_rate_hz,
+            iq_level_dbfs: self.iq_level_dbfs,
+            gain: self.gain,
+            gain_change_request: self.gain_change_request,
+            service_switch_pending: Arc::clone(&self.service_switch_pending),
+            status: "tuning".to_string(),
+            clear_mot_image: true,
+            ..Self::default()
+        };
     }
 
     fn request_service(&mut self, label: String) {
@@ -281,10 +327,18 @@ fn spawn_dab_tui(
 
         let mut save_message_until: Option<Instant> = None;
         let mut last_image: Option<(String, Rect, usize)> = None;
+        if keyboard_available {
+            let _ = execute!(std::io::stdout(), EnableMouseCapture);
+        }
         let mut view = WaterfallView::new(&std::io::stdout());
 
         while running.load(Ordering::Relaxed) {
-            // Auto-clear save feedback after a few seconds
+            // Auto-clear feedback (also the main loop's) after a few seconds
+            if save_message_until.is_none()
+                && state.lock().is_ok_and(|s| !s.save_message.is_empty())
+            {
+                save_message_until = Some(Instant::now() + Duration::from_secs(4));
+            }
             if let Some(until) = save_message_until
                 && Instant::now() >= until
             {
@@ -312,19 +366,19 @@ fn spawn_dab_tui(
 
                     // The waterfall has what the rest leaves.
                     let band_rows = area.height.saturating_sub(20).min(waterfall::ROWS);
-                    // Outer vertical split: header (1) / body / waterfall / footer (1)
+                    // Outer vertical split: header (1) / waterfall / body / footer (1)
                     let rows = Layout::default()
                         .direction(Direction::Vertical)
                         .constraints([
                             Constraint::Length(1),
-                            Constraint::Min(0),
                             Constraint::Length(band_rows),
+                            Constraint::Min(0),
                             Constraint::Length(1),
                         ])
                         .split(area);
                     let header_area = rows[0];
-                    let body_area = rows[1];
-                    let band_area = rows[2];
+                    let band_area = rows[1];
+                    let body_area = rows[2];
                     let footer_area = rows[3];
 
                     // ── Header ──
@@ -504,6 +558,16 @@ fn spawn_dab_tui(
             // Drain keys rather than postponing Enter/q one tick per key.
             while keyboard_available && event::poll(Duration::ZERO).unwrap_or(false) {
                 match event::read() {
+                    Ok(Event::Mouse(mouse))
+                        if mouse.kind == MouseEventKind::Down(MouseButton::Left) =>
+                    {
+                        if let Some(hz) = view.frequency_at(mouse.column, mouse.row)
+                            && let Ok(mut s) = state.lock()
+                        {
+                            let (name, hz, _) = constants::nearest_channel(hz as u32);
+                            s.request_channel((name, hz));
+                        }
+                    }
                     Ok(Event::Resize(_, _)) => {
                         // Clear Kitty graphics layer images before resize;
                         // they persist at old absolute coordinates otherwise,
@@ -582,6 +646,9 @@ fn spawn_dab_tui(
             thread::sleep(Duration::from_millis(50));
         }
 
+        if keyboard_available {
+            let _ = execute!(std::io::stdout(), DisableMouseCapture);
+        }
         let _ = view.clear(&mut std::io::stdout());
         let _ = terminal.clear();
         let _ = terminal.show_cursor();
@@ -838,7 +905,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     // (e.g. an off-channel HACKRF tune to dodge a DC spike) is compensated by
     // the rotator below. (Meaningful for wideband/high-rate sources; not useful
     // for RTL-SDR where bandwidth == sample rate.)
-    let input_center = if let Some(hz) = cli.center_freq {
+    let mut input_center = if let Some(hz) = cli.center_freq {
         hz
     } else if let Some(meta) = file_meta {
         meta.center_freq_hz
@@ -1111,8 +1178,55 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         None
     };
 
+    // The service asked for is of the first channel only.
+    let mut channel_changed = false;
     let mut main_loop_iter = 0usize;
     while app_running.load(Ordering::Relaxed) {
+        let channel_request = tui_state
+            .lock()
+            .ok()
+            .and_then(|mut s| s.channel_request.take());
+        if let Some((name, hz)) = channel_request {
+            // A device follows, a recording keeps its band.
+            let center = if is_file_source {
+                input_center
+            } else {
+                hz.saturating_add_signed(-shift_hz)
+            };
+            let tuned = DabReceiver::new(input_sample_rate, f64::from(center), f64::from(hz))
+                .and_then(|receiver| {
+                    source.tune(center).map_err(|e| e.to_string())?;
+                    Ok(receiver)
+                });
+            match tuned {
+                Ok(receiver) => {
+                    dab = receiver;
+                    dab.keep_logical_frames = cli.output.is_some();
+                    input_center = center;
+                    channel_changed = true;
+                    decoding_service = false;
+                    first_pcm_logged = false;
+                    audio_primed_logged = false;
+                    announced_service_label = true;
+                    announced_playing = None;
+                    if !is_file_source {
+                        // Samples still in flight from the previous channel.
+                        startup_discard_samples = 5 * constants::T_F;
+                    }
+                    audio_control.flush_for_switch();
+                    if let Ok(mut s) = tui_state.lock() {
+                        s.show_channel((name, hz));
+                    }
+                }
+                Err(error) => {
+                    if let Ok(mut s) = tui_state.lock() {
+                        s.service_switch_pending.store(false, Ordering::Relaxed);
+                        s.save_message = format!("{name}: {error}");
+                    }
+                }
+            }
+        }
+
         // For file playback, stop consuming the recording once the TUI has a
         // selectable service list. Without this pause the decoder races to EOF
         // before the user can press Enter, making the TUI appear to crash.
@@ -1128,7 +1242,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         if should_pause_for_tui_selection(
             tui_enabled,
             is_file_source,
-            cli.service.is_some(),
+            cli.service.is_some() && !channel_changed,
             dab.selected_service().is_some(),
             dab.frames() as usize,
             has_selectable_service,
@@ -1136,7 +1250,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             if let Ok(mut s) = tui_state.lock() {
                 s.status = "select a service".to_string();
             }
-            while app_running.load(Ordering::Relaxed) && dab.selected_service().is_none() {
+            let another_channel =
+                || tui_state.lock().is_ok_and(|s| s.channel_request.is_some());
+            while app_running.load(Ordering::Relaxed)
+                && dab.selected_service().is_none()
+                && !another_channel()
+            {
                 if let Some(sid) = apply_tui_service_switch(
                     dab.ensemble(),
                     dab.selected_service().is_some(),
@@ -1154,6 +1273,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             }
             if !app_running.load(Ordering::Relaxed) {
                 break;
+            }
+            if another_channel() {
+                continue;
             }
         }
 
@@ -2068,6 +2190,35 @@ fn capture_file_metadata(path: &str) -> Option<FileMeta> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn another_channel_forgets_the_ensemble_and_keeps_the_gain() {
+        let mut state = TuiState {
+            ensemble_name: "BORDEAUX 8C".into(),
+            channel: "8C".into(),
+            center_freq_hz: 199_360_000,
+            service: "NOVA".into(),
+            services: vec![("NOVA".into(), Some(88))],
+            gain: Some(30.0),
+            ..Default::default()
+        };
+        let pending = Arc::clone(&state.service_switch_pending);
+        state.request_channel(("8C", 199_360_000));
+        assert!(state.channel_request.is_none() && !pending.load(Ordering::Relaxed));
+        state.request_channel(("8D", 201_072_000));
+        assert!(pending.load(Ordering::Relaxed));
+        let request = state.channel_request.take().unwrap();
+        state.show_channel(request);
+        assert!(!pending.load(Ordering::Relaxed));
+        assert!(Arc::ptr_eq(&pending, &state.service_switch_pending));
+        assert_eq!(
+            (state.channel.as_str(), state.center_freq_hz),
+            ("8D", 201_072_000)
+        );
+        assert!(state.ensemble_name.is_empty() && state.services.is_empty());
+        assert!(state.service.is_empty() && state.clear_mot_image);
+        assert_eq!(state.gain, Some(30.0));
+    }
 
     #[test]
     fn detects_gqrx_and_rtlsdr_capture_names() {
